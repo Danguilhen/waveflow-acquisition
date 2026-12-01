@@ -8,6 +8,7 @@ let
   stateDir = cfg.stateDir or "/run/waveflow-acquisition";
   wgInterface = "wg-acq";
   listenPort = cfg.listenPort or 57391;
+  sidecarPort = cfg.sidecarPort or 7779;
   tunnelListenPort = cfg.tunnelListenPort or 51821;
   wireguardAddress = cfg.wireguardAddress or "100.64.0.2/32";
   wireguardPrivateKeyFile = cfg.wireguardPrivateKeyFile or "";
@@ -15,13 +16,28 @@ let
   wireguardEndpoint = cfg.wireguardEndpoint or "";
   wireguardAllowedIPs = cfg.wireguardAllowedIPs or [ "0.0.0.0/0" "::/0" ];
   wireguardDNS = cfg.wireguardDNS or [ ];
+
+  # The Rust sidecar source lives next to this module (sidecar/ at the flake
+  # root). Build it with rustPlatform so the NixOS module is self-contained.
+  sidecarSrc = ./../../sidecar;
+
+  sidecar = pkgs.rustPlatform.buildRustPackage rec {
+    pname = "waveflow-acquisition-sidecar";
+    version = "0.1.0";
+    src = sidecarSrc;
+    cargoHash = lib.placeholderHash;
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    doCheck = false;
+  };
+
+  rqbitUrl = "http://127.0.0.1:7778";
 in
 {
   options.interlock.waveflow-acquisition = {
     enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "WaveFlow acquisition service: OIDC-only torrent acquisition with VPN kill switch.";
+      description = "WaveFlow acquisition service: OIDC-aware torrent acquisition with VPN kill switch and local ask UI.";
     };
 
     dataDir = lib.mkOption {
@@ -40,6 +56,12 @@ in
       type = lib.types.port;
       default = 57391;
       description = "rqbit listen port (peer connections).";
+    };
+
+    sidecarPort = lib.mkOption {
+      type = lib.types.port;
+      default = 7779;
+      description = "Sidecar HTTP API and ask UI listen port.";
     };
 
     tunnelListenPort = lib.mkOption {
@@ -96,7 +118,7 @@ in
     extraEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
-      description = "Additional environment variables passed to rqbit.";
+      description = "Additional environment variables passed to the sidecar.";
     };
   };
 
@@ -144,9 +166,9 @@ in
     # ----------------------------------------------------------------------
     # rqbit torrent client, bound to wg-acq
     # ----------------------------------------------------------------------
-    systemd.services.waveflow-acquisition = {
-      description = "WaveFlow acquisition service (rqbit over WireGuard)";
-      documentation = "https://github.com/Danguilhen/waveflow-acquisition";
+    systemd.services.rqbit = {
+      description = "rqbit torrent client over WireGuard";
+      documentation = "https://github.com/rqbit/rqbit";
       wants = [ "network-online.target" "networking-wireguard-${wgInterface}.service" ];
       after = [ "network-online.target" "networking-wireguard-${wgInterface}.service" ];
       wantedBy = [ "multi-user.target" ];
@@ -169,9 +191,41 @@ in
           WAVEFLOW_ACQ_STATE_DIR = stateDir;
           WAVEFLOW_ACQ_LISTEN_PORT = toString listenPort;
         } // cfg.extraEnv;
-        # Device policy: allow TUN device creation for WireGuard.
         DevicePolicy = "closed";
         PrivateDevices = false; # we need /dev/net/tun
+        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+      };
+    };
+
+    # ----------------------------------------------------------------------
+    # WaveFlow acquisition sidecar: ask UI + rqbit client
+    # ----------------------------------------------------------------------
+    systemd.services.waveflow-acquisition = {
+      description = "WaveFlow acquisition sidecar (ask UI over rqbit)";
+      documentation = "https://github.com/Danguilhen/waveflow-acquisition";
+      wants = [ "network-online.target" "rqbit.service" "networking-wireguard-${wgInterface}.service" ];
+      after = [ "network-online.target" "rqbit.service" "networking-wireguard-${wgInterface}.service" ];
+      wantedBy = [ "multi-user.target" ];
+
+      serviceConfig = {
+        Type = "simple";
+        User = userName;
+        Group = groupName;
+        WorkingDirectory = dataDir;
+        StateDirectory = stateDir;
+        StateDirectoryMode = "0750";
+        RuntimeDirectory = stateDir;
+        RuntimeDirectoryMode = "0750";
+        ExecStart = "${sidecar}/bin/waveflow-acquisition-sidecar --listen 127.0.0.1:${toString sidecarPort} --rqbit-url ${rqbitUrl} --data-dir ${dataDir}";
+        Restart = "on-failure";
+        RestartSec = 5;
+        Environment = lib.mapAttrsToList (k: v: "${k}=${v}") {
+          WAVEFLOW_ACQ_LISTEN = "127.0.0.1:${toString sidecarPort}";
+          WAVEFLOW_ACQ_RQBIT_URL = rqbitUrl;
+          WAVEFLOW_ACQ_DATA_DIR = toString dataDir;
+        } // cfg.extraEnv;
+        DevicePolicy = "closed";
+        PrivateDevices = false; # we need /dev/net/tun for outbound via wg-acq
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
       };
     };
@@ -228,7 +282,7 @@ in
         owner = userName;
         group = groupName;
         mode = "0400";
-        restartUnits = [ "networking-wireguard-${wgInterface}.service" "waveflow-acquisition.service" ];
+        restartUnits = [ "networking-wireguard-${wgInterface}.service" "rqbit.service" "waveflow-acquisition.service" ];
       };
       settings.key = "waveflow-acquisition/wireguard-private-key";
     };
