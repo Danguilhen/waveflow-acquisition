@@ -160,7 +160,7 @@ async fn acquire(
     Json(params): Json<AcquireParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let client = reqwest::Client::new();
-    let url = format!("{}/api/v1/torrents", state.config.rqbit_url);
+    let url = format!("{}/torrents", state.config.rqbit_url);
 
     #[derive(Serialize)]
     struct AddTorrent {
@@ -195,7 +195,7 @@ async fn list_torrents(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let client = reqwest::Client::new();
-    let url = format!("{}/api/v1/torrents", state.config.rqbit_url);
+    let url = format!("{}/torrents", state.config.rqbit_url);
 
     let res = client
         .get(&url)
