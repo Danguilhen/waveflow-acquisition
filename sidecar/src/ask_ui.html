@@ -44,6 +44,14 @@
     const statusEl = document.getElementById("status");
     const resultsEl = document.getElementById("results");
 
+    // Pre-fill the query from the URL (?q=...) so WaveFlow can deep-link
+    // straight into the ask UI with a search already typed.
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get("q");
+    if (q) {
+      queryEl.value = q;
+    }
+
     searchBtn.addEventListener("click", async () => {
       const q = queryEl.value.trim();
       if (!q) return;
@@ -52,7 +60,7 @@
       statusEl.className = "status";
       resultsEl.innerHTML = "";
       try {
-        const res = await fetch(`/search?q=${encodeURIComponent(q)}`);
+        const res = await fetch(`search?q=${encodeURIComponent(q)}`);
         const data = await res.json();
         if (!data || data.length === 0) {
           resultsEl.innerHTML = '<div class="empty">No results.</div>';
@@ -90,7 +98,7 @@
       btn.textContent = "Acquiring…";
       btn.disabled = true;
       try {
-        const res = await fetch("/acquire", {
+        const res = await fetch("acquire", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ magnet: item.magnet ?? "" }),
