@@ -25,6 +25,11 @@
     .status { margin-top: 1rem; font-size: 0.875rem; min-height: 1.25rem; }
     .ok { color: #34c759; }
     .err { color: #ff3b30; }
+    .divider { margin: 1.5rem 0; border-top: 1px solid #d2d2d7; }
+    .magnet-card { margin-top: 1rem; }
+    .magnet-card label { margin-bottom: 0.5rem; }
+    textarea { width: 100%; padding: 0.625rem 0.875rem; border: 1px solid #d2d2d7; border-radius: 8px; font-family: monospace; font-size: 0.875rem; margin-bottom: 0.75rem; }
+    .acquire-magnet { width: auto; padding: 0.5rem 1rem; }
   </style>
 </head>
 <body>
@@ -37,12 +42,24 @@
       <div id="status" class="status"></div>
       <div id="results" class="results"></div>
     </div>
+
+    <div class="divider"></div>
+
+    <div class="card magnet-card">
+      <label for="magnet">Or paste a magnet link directly</label>
+      <textarea id="magnet" rows="3" placeholder="magnet:?xt=urn:btih:…"></textarea>
+      <button id="acquireMagnet" class="acquire-magnet">Acquire magnet</button>
+      <div id="magnetStatus" class="status"></div>
+    </div>
   </div>
   <script>
     const queryEl = document.getElementById("query");
     const searchBtn = document.getElementById("search");
     const statusEl = document.getElementById("status");
     const resultsEl = document.getElementById("results");
+    const magnetEl = document.getElementById("magnet");
+    const acquireMagnetBtn = document.getElementById("acquireMagnet");
+    const magnetStatusEl = document.getElementById("magnetStatus");
 
     // Pre-fill the query from the URL (?q=...) so WaveFlow can deep-link
     // straight into the ask UI with a search already typed.
@@ -87,6 +104,39 @@
         console.error(err);
       } finally {
         searchBtn.disabled = false;
+      }
+    });
+
+    queryEl.addEventListener("keypress", (e) => { if (e.key === "Enter") searchBtn.click(); });
+
+    acquireMagnetBtn.addEventListener("click", async () => {
+      const magnet = magnetEl.value.trim();
+      if (!magnet) return;
+      acquireMagnetBtn.disabled = true;
+      magnetStatusEl.textContent = "Acquiring…";
+      magnetStatusEl.className = "status";
+      try {
+        const res = await fetch("acquire", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ magnet }),
+        });
+        if (res.ok) {
+          acquireMagnetBtn.textContent = "Acquired";
+          acquireMagnetBtn.style.background = "#34c759";
+          magnetStatusEl.textContent = "Sent to download.";
+          magnetStatusEl.className = "status ok";
+          magnetEl.value = "";
+        } else {
+          acquireMagnetBtn.disabled = false;
+          magnetStatusEl.textContent = "Acquire failed.";
+          magnetStatusEl.className = "status err";
+        }
+      } catch (err) {
+        acquireMagnetBtn.disabled = false;
+        magnetStatusEl.textContent = "Acquire failed.";
+        magnetStatusEl.className = "status err";
+        console.error(err);
       }
     });
 
