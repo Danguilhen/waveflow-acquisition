@@ -1298,6 +1298,43 @@ fn is_audio_name(name: &str) -> bool {
     AUDIO_EXTENSIONS.contains(&extension_of(name).as_str())
 }
 
+fn is_lossless_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "flac" | "alac" | "ape" | "wv" | "aiff" | "aif" | "dsf" | "dff"
+    )
+}
+
+/// A song's identity across formats: the filename stem, normalized, with any
+/// leading track numbers removed ("12. Forget Me Not" == "Forget Me Not").
+fn song_stem(filename: &str) -> String {
+    let normalized = filename.replace('\\', "/");
+    let stem = std::path::Path::new(&normalized)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let normalized_stem = normalize(&stem);
+    let mut tokens: Vec<&str> = normalized_stem.split_whitespace().collect();
+    while tokens
+        .first()
+        .map(|token| token.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+    {
+        tokens.remove(0);
+    }
+    tokens.join(" ")
+}
+
+fn better_audio(candidate: &SlskdFile, current: &SlskdFile) -> bool {
+    let candidate_lossless = is_lossless_ext(&extension_of(&candidate.filename));
+    let current_lossless = is_lossless_ext(&extension_of(&current.filename));
+    match (candidate_lossless, current_lossless) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => candidate.size > current.size,
+    }
+}
+
 fn is_forbidden_name(name: &str) -> bool {
     if FORBIDDEN_EXTENSIONS.contains(&extension_of(name).as_str()) {
         return true;
@@ -1585,10 +1622,28 @@ fn pick_soulseek(
             if unsafe_dir || audio.is_empty() {
                 continue;
             }
+            // One file per song. A peer often carries both FLAC and MP3 of the
+            // same track; keep the lossless (or larger) one so the library has
+            // no duplicate titles.
+            let mut unique: Vec<&SlskdFile> = Vec::new();
+            for file in audio {
+                let stem = song_stem(&file.filename);
+                if let Some(position) = unique
+                    .iter()
+                    .position(|kept| song_stem(&kept.filename) == stem)
+                {
+                    if better_audio(file, unique[position]) {
+                        unique[position] = file;
+                    }
+                } else {
+                    unique.push(file);
+                }
+            }
+            let audio = unique;
             // An album's track count within a generous band: a standard vs
-            // deluxe edition is fine, a single stray track or a box set is not.
+            // deluxe edition is fine, a single stray track is not.
             if let Some(expected) = expected_tracks.filter(|expected| *expected > 0) {
-                let floor = (expected * 3 / 5).max(3);
+                let floor = (expected / 2).max(3);
                 let ceiling = expected * 2 + 5;
                 if audio.len() < floor || audio.len() > ceiling {
                     continue;
