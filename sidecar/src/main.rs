@@ -8,6 +8,7 @@ use axum::{
     Router,
 };
 use clap::Parser;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -44,6 +45,8 @@ struct AppState {
     config: Config,
     /// Last MusicBrainz results, keyed by query. In-memory only.
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
+    /// Release-group details already fetched, keyed by mbid.
+    releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
 }
 
 /// One MusicBrainz release group, as the web client presents it. No torrent,
@@ -124,6 +127,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
+        releases: Arc::new(RwLock::new(HashMap::new())),
     };
 
     // The importer moves finished torrents into the library's folder and asks
@@ -142,6 +146,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/", get(ask_ui))
         .route("/search", get(search))
+        .route("/release", get(release))
         .route("/cover", get(cover))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
@@ -324,42 +329,12 @@ async fn musicbrainz_throttle() {
 
 /// Ask MusicBrainz for release groups matching `query`.
 async fn search_musicbrainz(query: &str) -> Result<Vec<MusicResult>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(MUSICBRAINZ_USER_AGENT)
-        .build()?;
+    let client = musicbrainz_client()?;
     let url = format!(
         "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=25",
         urlencoding(query)
     );
-
-    // MusicBrainz sheds load with 503/429 under pressure. A couple of spaced
-    // retries turn a busy moment into a slightly slower answer rather than an
-    // empty search; the 1.1 s gate below still keeps us inside its rate.
-    let mut response = None;
-    for attempt in 0..4 {
-        musicbrainz_throttle().await;
-        let candidate = client
-            .get(&url)
-            .header("accept", "application/json")
-            .send()
-            .await?;
-        let status = candidate.status();
-        if status.is_success() {
-            response = Some(candidate);
-            break;
-        }
-        if (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
-            && attempt < 3
-        {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        anyhow::bail!("MusicBrainz returned {status}");
-    }
-    let response = response.ok_or_else(|| anyhow::anyhow!("MusicBrainz stayed busy"))?;
-    let body: MbResponse = response.json().await?;
+    let body: MbResponse = musicbrainz_get(&client, &url).await?;
 
     Ok(body
         .release_groups
@@ -413,6 +388,220 @@ fn is_valid_mbid(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+fn musicbrainz_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(MUSICBRAINZ_USER_AGENT)
+        .build()?)
+}
+
+/// A MusicBrainz GET that honours the rate gate and retries load-shedding
+/// (503/429) a few times with a two-second gap.
+async fn musicbrainz_get<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<T> {
+    let mut last_status = None;
+    for attempt in 0..4 {
+        musicbrainz_throttle().await;
+        let response = client
+            .get(url)
+            .header("accept", "application/json")
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json().await?);
+        }
+        if (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            && attempt < 3
+        {
+            last_status = Some(status);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        anyhow::bail!("MusicBrainz returned {status}");
+    }
+    anyhow::bail!("MusicBrainz stayed busy ({last_status:?})")
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseParams {
+    mbid: String,
+}
+
+/// A release group with its tracklist, as the details dialog shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReleaseDetail {
+    mbid: String,
+    title: String,
+    artist: String,
+    year: Option<i32>,
+    kind: Option<String>,
+    tracks: Vec<ReleaseTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReleaseTrack {
+    position: i64,
+    title: String,
+    length_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbReleaseGroupDetail {
+    id: String,
+    title: String,
+    #[serde(rename = "primary-type")]
+    primary_type: Option<String>,
+    #[serde(rename = "secondary-types", default)]
+    secondary_types: Vec<String>,
+    #[serde(rename = "first-release-date")]
+    first_release_date: Option<String>,
+    #[serde(rename = "artist-credit", default)]
+    artist_credit: Vec<MbArtistCredit>,
+    #[serde(default)]
+    releases: Vec<MbReleaseLite>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbReleaseLite {
+    id: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbReleaseRecordings {
+    #[serde(default)]
+    media: Vec<MbMedium>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbMedium {
+    #[serde(default)]
+    tracks: Vec<MbTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbTrack {
+    #[serde(default)]
+    position: Option<i64>,
+    title: String,
+    #[serde(default)]
+    length: Option<i64>,
+}
+
+/// GET /release?mbid= — a release group's metadata and tracklist.
+async fn release(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ReleaseParams>,
+) -> Result<Json<ReleaseDetail>, StatusCode> {
+    if !is_valid_mbid(&params.mbid) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(cached) = state.releases.read().await.get(&params.mbid).cloned() {
+        return Ok(Json(cached));
+    }
+    let client = musicbrainz_client().map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let detail = fetch_release_detail(&client, &params.mbid)
+        .await
+        .map_err(|error| {
+            warn!("release {} failed: {error}", params.mbid);
+            StatusCode::BAD_GATEWAY
+        })?;
+    state
+        .releases
+        .write()
+        .await
+        .insert(params.mbid.clone(), detail.clone());
+    Ok(Json(detail))
+}
+
+async fn fetch_release_detail(
+    client: &reqwest::Client,
+    mbid: &str,
+) -> Result<ReleaseDetail> {
+    let url = format!(
+        "https://musicbrainz.org/ws/2/release-group/{mbid}?inc=releases+artist-credits&fmt=json"
+    );
+    let group: MbReleaseGroupDetail = musicbrainz_get(client, &url).await?;
+
+    // Prefer an official edition; otherwise the first the provider lists.
+    let chosen = group
+        .releases
+        .iter()
+        .find(|release| {
+            release
+                .status
+                .as_deref()
+                .map(|status| status.eq_ignore_ascii_case("official"))
+                .unwrap_or(false)
+                && release.date.is_some()
+        })
+        .or_else(|| group.releases.first());
+
+    let mut tracks = Vec::new();
+    if let Some(edition) = chosen {
+        let recordings_url = format!(
+            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artist-credits&fmt=json",
+            edition.id
+        );
+        if let Ok(recordings) =
+            musicbrainz_get::<MbReleaseRecordings>(client, &recordings_url).await
+        {
+            let mut counter = 1i64;
+            for medium in recordings.media {
+                for track in medium.tracks {
+                    let position = track.position.unwrap_or(counter);
+                    tracks.push(ReleaseTrack {
+                        position,
+                        title: track.title,
+                        length_ms: track.length,
+                    });
+                    counter += 1;
+                }
+            }
+        }
+    }
+
+    let artist = group
+        .artist_credit
+        .iter()
+        .map(|credit| credit.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let year = group
+        .first_release_date
+        .as_deref()
+        .and_then(|date| date.get(0..4))
+        .and_then(|year| year.parse::<i32>().ok());
+    let kind = group.primary_type.map(|primary| {
+        if group.secondary_types.is_empty() {
+            primary
+        } else {
+            format!("{primary} · {}", group.secondary_types.join(", "))
+        }
+    });
+
+    Ok(ReleaseDetail {
+        mbid: group.id,
+        title: group.title,
+        artist: if artist.is_empty() {
+            "Unknown artist".to_string()
+        } else {
+            artist
+        },
+        year,
+        kind,
+        tracks,
+    })
+}
+
 /// POST /acquire — hand rqbit the torrent for a request.
 ///
 /// A request names a MusicBrainz release (artist + title). The sidecar finds
@@ -438,15 +627,9 @@ async fn acquire(
             if artist.is_empty() || title.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let query = format!("{artist} {title}");
-            let rows = match search_indexers(&query).await {
-                Ok(rows) => rows,
-                Err(err) => {
-                    warn!("indexer search for request {query:?} failed: {err}");
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-            };
-            let chosen = pick_best_release(&rows, artist, title).ok_or(StatusCode::NOT_FOUND)?;
+            let chosen = find_release(artist, title)
+                .await
+                .ok_or(StatusCode::NOT_FOUND)?;
             chosen.magnet.clone().ok_or(StatusCode::BAD_GATEWAY)?
         }
     };
@@ -474,26 +657,80 @@ async fn acquire(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// Pick the indexer row most likely to be the release asked for: those whose
-/// title mentions the artist and the album beat those that do not, and seeders
-/// break the tie. A row that matches neither still wins if it is the only one.
+/// Find the best indexer row for a release, trying a few query shapes.
+///
+/// One plain `artist album` string misses rows whose uploader punctuated the
+/// title differently; the artist alone misses nothing but is too broad. So ask
+/// with all of the title, then its first few words, then the artist alone, and
+/// choose among everything that came back.
+async fn find_release(artist: &str, title: &str) -> Option<TorrentResult> {
+    let artist_norm = normalize(artist);
+    let title_tokens = significant_tokens(title);
+
+    let mut queries: Vec<String> = Vec::new();
+    queries.push(format!("{artist_norm} {}", title_tokens.join(" ")).trim().to_string());
+    if title_tokens.len() > 1 {
+        let short = title_tokens.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+        queries.push(format!("{artist_norm} {short}").trim().to_string());
+    }
+    queries.push(artist_norm.clone());
+
+    let mut rows: Vec<TorrentResult> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for query in queries {
+        if query.trim().is_empty() {
+            continue;
+        }
+        match search_indexers(&query).await {
+            Ok(found) => {
+                for row in found {
+                    if let Some(magnet) = &row.magnet {
+                        if seen.insert(magnet.clone()) {
+                            rows.push(row);
+                        }
+                    }
+                }
+            }
+            Err(error) => warn!("indexer search {query:?} failed: {error}"),
+        }
+    }
+
+    pick_best_release(&rows, artist, title).cloned()
+}
+
+/// Pick the indexer row most likely to be the release asked for.
+///
+/// A row must name the artist **and** carry at least half the album's words:
+/// a search that only found the artist's other albums is a miss, not a reason
+/// to download the wrong one. Seeders and fuller title matches break the tie.
 fn pick_best_release<'a>(
     rows: &'a [TorrentResult],
     artist: &str,
     title: &str,
 ) -> Option<&'a TorrentResult> {
     let artist_token = first_token(artist);
-    let title_token = first_token(title);
+    let title_tokens = significant_tokens(title);
+    let needed = (title_tokens.len() + 1) / 2;
+
     let mut best: Option<&TorrentResult> = None;
     let mut best_score = i64::MIN;
     for row in rows {
         let haystack = normalize(&row.title);
-        let mut score = row.seeds.unwrap_or(0) as i64;
-        if !artist_token.is_empty() && haystack.contains(&artist_token) {
-            score += 10_000;
+        let artist_hit = !artist_token.is_empty() && haystack.contains(&artist_token);
+        if !artist_hit {
+            continue;
         }
-        if !title_token.is_empty() && haystack.contains(&title_token) {
-            score += 5_000;
+        let hits = title_tokens
+            .iter()
+            .filter(|token| haystack.contains(token.as_str()))
+            .count();
+        if !title_tokens.is_empty() && hits < needed.max(1) {
+            continue;
+        }
+        let mut score = row.seeds.unwrap_or(0) as i64;
+        score += 20_000;
+        if !title_tokens.is_empty() {
+            score += (hits as i64) * 4_000 / title_tokens.len() as i64;
         }
         if score > best_score {
             best_score = score;
@@ -512,6 +749,17 @@ fn normalize(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The distinct words of a title worth matching on, in order.
+fn significant_tokens(value: &str) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    normalize(value)
+        .split_whitespace()
+        .filter(|token| token.len() >= 2)
+        .filter(|token| seen.insert((*token).to_string()))
+        .map(|token| token.to_string())
+        .collect()
 }
 
 fn first_token(value: &str) -> String {
@@ -572,9 +820,11 @@ async fn search_indexers(q: &str) -> Result<Vec<TorrentResult>> {
         .user_agent("Mozilla/5.0 (compatible; waveflow-acquisition/0.1)")
         .build()?;
 
-    // Category 100 is apibay's parent "Audio" bucket: music, FLAC, audiobooks.
+    // apibay's category filter is unreliable: `cat=100` answered nothing for
+    // artists whose albums are plainly there, while `cat=0` found them. Ask
+    // for everything and keep the audio categories (100–199) ourselves.
     let url = format!(
-        "https://apibay.org/q.php?q={}&cat=100",
+        "https://apibay.org/q.php?q={}&cat=0",
         urlencoding(q)
     );
     let res = client.get(&url).send().await?;
@@ -586,6 +836,7 @@ async fn search_indexers(q: &str) -> Result<Vec<TorrentResult>> {
     let mut results: Vec<TorrentResult> = rows
         .into_iter()
         .filter(|row| row.id != "0" && row.info_hash.len() == 40)
+        .filter(|row| row.category.starts_with('1'))
         .map(|row| {
             let size_bytes = row.size.parse::<u64>().unwrap_or(0);
             let seeds = row.seeders.parse::<u64>().unwrap_or(0);
@@ -631,6 +882,9 @@ struct ApibayRow {
     size: String,
     seeders: String,
     leechers: String,
+    /// The TPB category code; audio is 100–199.
+    #[serde(default)]
+    category: String,
 }
 
 /// Percent-encode a query for a URL component, matching what `urlencoding`
@@ -959,9 +1213,18 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_best_seeded_when_nothing_matches() {
+    fn refuses_the_artists_other_albums() {
+        let rows = vec![
+            row("HONNE - no song without you (2020)", 40),
+            row("Honne - Warm on a Cold Night (2016)", 20),
+        ];
+        assert!(pick_best_release(&rows, "HONNE", "Love Me / Love Me Not").is_none());
+    }
+
+    #[test]
+    fn returns_none_when_nothing_matches() {
         let rows = vec![row("Nope", 3), row("Also nope", 9)];
-        assert_eq!(pick_best_release(&rows, "Burial", "Untrue").unwrap().seeds, Some(9));
+        assert!(pick_best_release(&rows, "Burial", "Untrue").is_none());
     }
 
     #[test]
