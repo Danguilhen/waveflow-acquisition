@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use axum::{
+    body::Bytes,
     extract::{Query, State},
-    http::StatusCode,
-    response::{Html, Json},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Json},
     routing::{get, post},
     Router,
 };
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -41,10 +42,24 @@ struct Config {
 #[derive(Debug, Clone)]
 struct AppState {
     config: Config,
-    /// Last search results, keyed by query. In-memory only for now.
-    searches: Arc<RwLock<HashMap<String, Vec<TorrentResult>>>>,
+    /// Last MusicBrainz results, keyed by query. In-memory only.
+    searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
 }
 
+/// One MusicBrainz release group, as the web client presents it. No torrent,
+/// no indexer, no size: the person is choosing a record, and how it is fetched
+/// is the sidecar's business.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MusicResult {
+    mbid: String,
+    title: String,
+    artist: String,
+    year: Option<i32>,
+    kind: Option<String>,
+}
+
+/// A torrent row from the indexer. Internal: it decides what to grab, never
+/// what the UI shows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TorrentResult {
     indexer: String,
@@ -63,7 +78,23 @@ struct SearchParams {
 
 #[derive(Debug, Deserialize)]
 struct AcquireParams {
-    magnet: String,
+    /// A magnet pasted by hand (the fallback path). Absent when the request
+    /// names a MusicBrainz release instead.
+    #[serde(default)]
+    magnet: Option<String>,
+    #[serde(default)]
+    mbid: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    year: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CoverParams {
+    mbid: String,
 }
 
 /// The ask UI: a single-page search and acquire interface.
@@ -111,6 +142,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/", get(ask_ui))
         .route("/search", get(search))
+        .route("/cover", get(cover))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .with_state(Arc::new(state));
@@ -168,11 +200,11 @@ async fn ask_ui() -> Html<&'static str> {
     Html(ASK_UI)
 }
 
-/// GET /search?q= — search indexers for a query.
+/// GET /search?q= — resolve a query to MusicBrainz release groups.
 async fn search(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
-) -> Json<Vec<TorrentResult>> {
+) -> Json<Vec<MusicResult>> {
     let q = params.q.trim().to_string();
     if q.is_empty() {
         return Json(Vec::new());
@@ -186,12 +218,10 @@ async fn search(
         }
     }
 
-    // Search indexers directly. For now this is a best-effort scrape of a few
-    // public indexers; Cardigann/Jackett integration comes next.
-    let results = match search_indexers(&q).await {
+    let results = match search_musicbrainz(&q).await {
         Ok(results) => results,
         Err(err) => {
-            warn!("search failed for {q:?}: {err}");
+            warn!("MusicBrainz search failed for {q:?}: {err}");
             Vec::new()
         }
     };
@@ -200,22 +230,233 @@ async fn search(
     Json(results)
 }
 
-/// POST /acquire — add a magnet link to rqbit.
+/// GET /cover?mbid= — proxy a release group's front cover, so the browser only
+/// ever talks to WaveFlow's own origin (the fetch to Cover Art Archive rides
+/// the sidecar's tunnel).
+async fn cover(
+    Query(params): Query<CoverParams>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_valid_mbid(&params.mbid) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(MUSICBRAINZ_USER_AGENT)
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let url = format!(
+        "https://coverartarchive.org/release-group/{}/front-250",
+        params.mbid
+    );
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !response.status().is_success() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes: Bytes = response
+        .bytes()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut headers = header::HeaderMap::new();
+    if let Ok(value) = content_type.parse() {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = "public, max-age=86400".parse() {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+    Ok((headers, bytes))
+}
+
+/// A MusicBrainz release-group search answer, reduced to what we present.
+#[derive(Debug, Deserialize)]
+struct MbResponse {
+    #[serde(rename = "release-groups", default)]
+    release_groups: Vec<MbReleaseGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbReleaseGroup {
+    id: String,
+    title: String,
+    #[serde(rename = "primary-type")]
+    primary_type: Option<String>,
+    #[serde(rename = "secondary-types", default)]
+    secondary_types: Vec<String>,
+    #[serde(rename = "first-release-date")]
+    first_release_date: Option<String>,
+    #[serde(rename = "artist-credit", default)]
+    artist_credit: Vec<MbArtistCredit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbArtistCredit {
+    name: String,
+}
+
+/// MusicBrainz asks clients to identify themselves and to send at most one
+/// request a second. Both are honoured here.
+const MUSICBRAINZ_USER_AGENT: &str =
+    "WaveFlow-Acquisition/0.1.0 (https://github.com/Danguilhen/waveflow-acquisition)";
+static MB_LAST_REQUEST: OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>> = OnceLock::new();
+
+/// Wait until at least 1.1 s have passed since the last MusicBrainz call.
+async fn musicbrainz_throttle() {
+    let gate = MB_LAST_REQUEST.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut last = gate.lock().await;
+    if let Some(previous) = *last {
+        let since = previous.elapsed();
+        let spacing = Duration::from_millis(1100);
+        if since < spacing {
+            tokio::time::sleep(spacing - since).await;
+        }
+    }
+    *last = Some(std::time::Instant::now());
+}
+
+/// Ask MusicBrainz for release groups matching `query`.
+async fn search_musicbrainz(query: &str) -> Result<Vec<MusicResult>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(MUSICBRAINZ_USER_AGENT)
+        .build()?;
+    let url = format!(
+        "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=25",
+        urlencoding(query)
+    );
+
+    // MusicBrainz sheds load with 503/429 under pressure. A couple of spaced
+    // retries turn a busy moment into a slightly slower answer rather than an
+    // empty search; the 1.1 s gate below still keeps us inside its rate.
+    let mut response = None;
+    for attempt in 0..4 {
+        musicbrainz_throttle().await;
+        let candidate = client
+            .get(&url)
+            .header("accept", "application/json")
+            .send()
+            .await?;
+        let status = candidate.status();
+        if status.is_success() {
+            response = Some(candidate);
+            break;
+        }
+        if (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            && attempt < 3
+        {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        anyhow::bail!("MusicBrainz returned {status}");
+    }
+    let response = response.ok_or_else(|| anyhow::anyhow!("MusicBrainz stayed busy"))?;
+    let body: MbResponse = response.json().await?;
+
+    Ok(body
+        .release_groups
+        .into_iter()
+        .map(|group| {
+            let MbReleaseGroup {
+                id,
+                title,
+                primary_type,
+                secondary_types,
+                first_release_date,
+                artist_credit,
+            } = group;
+            let artist = artist_credit
+                .iter()
+                .map(|credit| credit.name.trim())
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let year = first_release_date
+                .as_deref()
+                .and_then(|date| date.get(0..4))
+                .and_then(|year| year.parse::<i32>().ok());
+            let kind = primary_type.map(|primary| {
+                if secondary_types.is_empty() {
+                    primary
+                } else {
+                    format!("{primary} · {}", secondary_types.join(", "))
+                }
+            });
+            MusicResult {
+                mbid: id,
+                title,
+                artist: if artist.is_empty() {
+                    "Unknown artist".to_string()
+                } else {
+                    artist
+                },
+                year,
+                kind,
+            }
+        })
+        .collect())
+}
+
+/// A MusicBrainz mbid is a lowercase hex UUID.
+fn is_valid_mbid(value: &str) -> bool {
+    value.len() == 36
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// POST /acquire — hand rqbit the torrent for a request.
+///
+/// A request names a MusicBrainz release (artist + title). The sidecar finds
+/// the best-matching indexer row for it and grabs that; the caller never sees
+/// the torrent. A raw `magnet` is still accepted for the manual fallback.
 ///
 /// rqbit's `POST /torrents` reads the magnet as the **request body**, not as
-/// JSON: a `{"magnet": …}` object is parsed as a torrent and rejected. Send
-/// the string as `text/plain`, which is what the web UI does too.
+/// JSON, so the string is sent as `text/plain`.
 async fn acquire(
     State(state): State<Arc<AppState>>,
     Json(params): Json<AcquireParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let magnet = match params
+        .magnet
+        .as_deref()
+        .map(str::trim)
+        .filter(|magnet| !magnet.is_empty())
+    {
+        Some(magnet) => magnet.to_string(),
+        None => {
+            let artist = params.artist.as_deref().unwrap_or("").trim();
+            let title = params.title.as_deref().unwrap_or("").trim();
+            if artist.is_empty() || title.is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let query = format!("{artist} {title}");
+            let rows = match search_indexers(&query).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    warn!("indexer search for request {query:?} failed: {err}");
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            let chosen = pick_best_release(&rows, artist, title).ok_or(StatusCode::NOT_FOUND)?;
+            chosen.magnet.clone().ok_or(StatusCode::BAD_GATEWAY)?
+        }
+    };
+
     let client = reqwest::Client::new();
     let url = format!("{}/torrents", state.config.rqbit_url);
-
     let res = client
         .post(&url)
         .header("content-type", "text/plain")
-        .body(params.magnet)
+        .body(magnet.clone())
         .send()
         .await
         .map_err(|err| {
@@ -228,8 +469,57 @@ async fn acquire(
         return Err(StatusCode::BAD_GATEWAY);
     }
 
+    info!("acquired a release for a request");
     // The caller only needs to know it was accepted.
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Pick the indexer row most likely to be the release asked for: those whose
+/// title mentions the artist and the album beat those that do not, and seeders
+/// break the tie. A row that matches neither still wins if it is the only one.
+fn pick_best_release<'a>(
+    rows: &'a [TorrentResult],
+    artist: &str,
+    title: &str,
+) -> Option<&'a TorrentResult> {
+    let artist_token = first_token(artist);
+    let title_token = first_token(title);
+    let mut best: Option<&TorrentResult> = None;
+    let mut best_score = i64::MIN;
+    for row in rows {
+        let haystack = normalize(&row.title);
+        let mut score = row.seeds.unwrap_or(0) as i64;
+        if !artist_token.is_empty() && haystack.contains(&artist_token) {
+            score += 10_000;
+        }
+        if !title_token.is_empty() && haystack.contains(&title_token) {
+            score += 5_000;
+        }
+        if score > best_score {
+            best_score = score;
+            best = Some(row);
+        }
+    }
+    best
+}
+
+/// Lowercase, alphanumerics and single spaces only.
+fn normalize(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn first_token(value: &str) -> String {
+    normalize(value)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// GET /torrents — list torrents from rqbit.
@@ -622,4 +912,44 @@ async fn trigger_scan(client: &reqwest::Client, state: &AppState) {
         }
     }
     info!("import: asked WaveFlow to scan {scanned} library(ies)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(title: &str, seeds: u64) -> TorrentResult {
+        TorrentResult {
+            indexer: "test".to_string(),
+            title: title.to_string(),
+            url: String::new(),
+            size: None,
+            seeds: Some(seeds),
+            peers: None,
+            magnet: Some(format!("magnet:{title}")),
+        }
+    }
+
+    #[test]
+    fn prefers_a_row_naming_the_artist_and_album_over_raw_seeders() {
+        let rows = vec![
+            row("Unrelated Compilation", 9000),
+            row("Burial - Untrue (2007) [FLAC]", 5),
+            row("Burial - Untrue EP", 50),
+        ];
+        let best = pick_best_release(&rows, "Burial", "Untrue").unwrap();
+        assert!(best.title.contains("Burial"));
+    }
+
+    #[test]
+    fn falls_back_to_the_best_seeded_when_nothing_matches() {
+        let rows = vec![row("Nope", 3), row("Also nope", 9)];
+        assert_eq!(pick_best_release(&rows, "Burial", "Untrue").unwrap().seeds, Some(9));
+    }
+
+    #[test]
+    fn normalize_keeps_alphanumerics_and_collapses_punctuation() {
+        assert_eq!(normalize("Burial - Untrue [FLAC]"), "burial untrue flac");
+        assert_eq!(first_token("The Machete - Untrue"), "the");
+    }
 }
