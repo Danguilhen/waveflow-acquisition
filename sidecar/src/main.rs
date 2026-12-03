@@ -218,16 +218,117 @@ async fn list_torrents(
     Ok(Json(body))
 }
 
-/// Best-effort indexer search. Tries a few public indexers and returns
-/// whatever parses. This is intentionally minimal; a proper Cardigann or
-/// Jackett integration replaces it.
+/// Public trackers kept in the magnet for an indexer row that names none.
+const PUBLIC_TRACKERS: [&str; 5] = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+];
+
+/// Best-effort indexer search across public sources.
+///
+/// Today this asks The Pirate Bay's JSON API (`apibay.org`), which needs no key
+/// and returns structured rows: the one public indexer simple enough to read
+/// without a scraper. A Cardigann/Jackett integration replaces this and adds
+/// the private trackers; the wire shape of [`TorrentResult`] is what the web
+/// client renders, so it stays stable across that change.
 async fn search_indexers(q: &str) -> Result<Vec<TorrentResult>> {
-    let _client = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent("Mozilla/5.0 (compatible; waveflow-acquisition/0.1)")
         .build()?;
 
-    let _ = q;
+    // Category 100 is apibay's parent "Audio" bucket: music, FLAC, audiobooks.
+    let url = format!(
+        "https://apibay.org/q.php?q={}&cat=100",
+        urlencoding(q)
+    );
+    let res = client.get(&url).send().await?;
+    if !res.status().is_success() {
+        anyhow::bail!("apibay returned {}", res.status());
+    }
+    let rows: Vec<ApibayRow> = res.json().await?;
 
-    Ok(Vec::new())
+    let mut results: Vec<TorrentResult> = rows
+        .into_iter()
+        .filter(|row| row.id != "0" && row.info_hash.len() == 40)
+        .map(|row| {
+            let size_bytes = row.size.parse::<u64>().unwrap_or(0);
+            let seeds = row.seeders.parse::<u64>().unwrap_or(0);
+            let peers = row.leechers.parse::<u64>().unwrap_or(0);
+            // apibay hands back an infohash and a name, no trackers. rqbit runs
+            // with DHT off (the listener is over the tunnel), so a magnet with
+            // no `tr=` has no way to find a peer. The public trackers below are
+            // the difference between a request that downloads and one that sits
+            // at zero forever.
+            let trackers = PUBLIC_TRACKERS
+                .iter()
+                .map(|tracker| format!("&tr={}", urlencoding(tracker)))
+                .collect::<String>();
+            TorrentResult {
+                indexer: "The Pirate Bay".to_string(),
+                title: row.name.clone(),
+                url: format!("https://thepiratebay.org/description.php?id={}", row.id),
+                size: Some(human_size(size_bytes)),
+                seeds: Some(seeds),
+                peers: Some(peers),
+                magnet: Some(format!(
+                    "magnet:?xt=urn:btih:{}&dn={}{}",
+                    row.info_hash,
+                    urlencoding(&row.name),
+                    trackers
+                )),
+            }
+        })
+        .collect();
+
+    // Best-seeded first: the row a person would pick is nearly always at the top.
+    results.sort_by(|a, b| b.seeds.cmp(&a.seeds));
+    Ok(results)
+}
+
+/// One row of apibay's `q.php` answer. Every field is a string on the wire.
+#[derive(Debug, Deserialize)]
+struct ApibayRow {
+    id: String,
+    name: String,
+    #[serde(rename = "info_hash")]
+    info_hash: String,
+    size: String,
+    seeders: String,
+    leechers: String,
+}
+
+/// Percent-encode a query for a URL component, matching what `urlencoding`
+/// would do without pulling a crate for one call.
+fn urlencoding(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Bytes as the shortest human-readable unit, for the size column.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }

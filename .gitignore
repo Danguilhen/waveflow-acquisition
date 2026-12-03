@@ -5,3 +5,6 @@
 .direnv/
 .env
 /Cargo.lock
+
+/result
+sidecar/target/
