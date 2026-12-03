@@ -159,7 +159,7 @@ struct Cli {
     #[arg(long, env = "WAVEFLOW_ACQ_WAVEFLOW_TOKEN_FILE")]
     waveflow_token_file: Option<std::path::PathBuf>,
 
-    #[arg(long, default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
+    #[arg(long = "import-interval", default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
     import_interval_secs: u64,
 }
 
