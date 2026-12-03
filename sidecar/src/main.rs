@@ -201,6 +201,10 @@ async fn search(
 }
 
 /// POST /acquire — add a magnet link to rqbit.
+///
+/// rqbit's `POST /torrents` reads the magnet as the **request body**, not as
+/// JSON: a `{"magnet": …}` object is parsed as a torrent and rejected. Send
+/// the string as `text/plain`, which is what the web UI does too.
 async fn acquire(
     State(state): State<Arc<AppState>>,
     Json(params): Json<AcquireParams>,
@@ -208,14 +212,10 @@ async fn acquire(
     let client = reqwest::Client::new();
     let url = format!("{}/torrents", state.config.rqbit_url);
 
-    #[derive(Serialize)]
-    struct AddTorrent {
-        magnet: String,
-    }
-
     let res = client
         .post(&url)
-        .json(&AddTorrent { magnet: params.magnet })
+        .header("content-type", "text/plain")
+        .body(params.magnet)
         .send()
         .await
         .map_err(|err| {
@@ -228,12 +228,8 @@ async fn acquire(
         return Err(StatusCode::BAD_GATEWAY);
     }
 
-    let body: serde_json::Value = res.json().await.map_err(|err| {
-        warn!("rqbit add parse failed: {err}");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    Ok(Json(body))
+    // The caller only needs to know it was accepted.
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// GET /torrents — list torrents from rqbit.
