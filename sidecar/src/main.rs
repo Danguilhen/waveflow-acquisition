@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use axum::{
     body::Bytes,
-    extract::{Query, State},
-    http::{header, StatusCode},
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json},
     routing::{get, post},
     Router,
@@ -51,6 +51,43 @@ struct AppState {
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
     /// Release-group details already fetched, keyed by mbid.
     releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
+    /// Sampled transfer stats for the admin dashboard (ring buffer).
+    stats: Arc<RwLock<Vec<StatSample>>>,
+    /// Requests and their decisions, persisted under the data dir.
+    requests: Arc<RwLock<Vec<AcquireRequest>>>,
+}
+
+/// One dashboard sample: bytes/second over the tunnel, and queue depth.
+#[derive(Debug, Clone, Serialize)]
+struct StatSample {
+    t: i64,
+    down_bps: u64,
+    up_bps: u64,
+    active: u32,
+    queued: u32,
+    /// Cumulative bytes, for totals.
+    down_bytes: u64,
+    up_bytes: u64,
+}
+
+/// A release requested by a person, waiting on (or decided by) an admin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AcquireRequest {
+    id: String,
+    artist: String,
+    title: String,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    mbid: Option<String>,
+    /// Who asked, from their WaveFlow session.
+    #[serde(default)]
+    user: Option<String>,
+    /// pending | approved | refused | notfound
+    status: String,
+    created_at: i64,
+    #[serde(default)]
+    decided_by: Option<String>,
 }
 
 /// One MusicBrainz release group, as the web client presents it. No torrent,
@@ -137,7 +174,13 @@ async fn main() -> Result<()> {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
         releases: Arc::new(RwLock::new(HashMap::new())),
+        stats: Arc::new(RwLock::new(Vec::new())),
+        requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
+
+    // Sample transfer stats for the admin dashboard.
+    let stats_state = state.clone();
+    tokio::spawn(async move { stats_loop(stats_state).await });
 
     // The importer moves finished torrents into the library's folder and asks
     // WaveFlow to scan it. Off unless a folder is named, so a sidecar with no
@@ -157,6 +200,11 @@ async fn main() -> Result<()> {
         .route("/search", get(search))
         .route("/release", get(release))
         .route("/cover", get(cover))
+        .route("/request", post(submit_request))
+        .route("/admin/stats", get(admin_stats))
+        .route("/admin/requests", get(admin_requests))
+        .route("/admin/requests/:id/approve", post(approve_request))
+        .route("/admin/requests/:id/refuse", post(refuse_request))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .with_state(Arc::new(state));
@@ -626,16 +674,20 @@ async fn fetch_release_detail(
 /// JSON, so the string is sent as `text/plain`.
 async fn acquire(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(params): Json<AcquireParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    // A pasted magnet is the manual fallback and goes straight to rqbit.
+    // The low-level path is for an administrator (manual magnets, scripts).
+    require_admin(&state, &headers).await?;
+
     if let Some(magnet) = params
         .magnet
         .as_deref()
         .map(str::trim)
         .filter(|magnet| !magnet.is_empty())
     {
-        return add_torrent(&state, magnet.to_string()).await;
+        add_torrent(&state, magnet.to_string()).await?;
+        return Ok(Json(serde_json::json!({ "ok": true })));
     }
 
     let artist = params.artist.as_deref().unwrap_or("").trim().to_string();
@@ -643,23 +695,42 @@ async fn acquire(
     if artist.is_empty() || title.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let expected_tracks = expected_track_count(&state, params.mbid.as_deref()).await;
+    match try_acquire(&state, &artist, &title, params.mbid.as_deref()).await? {
+        AcquireOutcome::Acquired => Ok(Json(serde_json::json!({ "ok": true }))),
+        AcquireOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+    }
+}
 
-    // Torrents first (fast and usually well-seeded) — only a confident match.
-    if let Some(chosen) = find_release(&artist, &title).await {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquireOutcome {
+    Acquired,
+    NotFound,
+}
+
+/// Acquire a release from torrents, then Soulseek. Only a confident match is
+/// grabbed; otherwise this is `NotFound`, never the wrong album.
+async fn try_acquire(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+    mbid: Option<&str>,
+) -> Result<AcquireOutcome, StatusCode> {
+    let expected_tracks = expected_track_count(state, mbid).await;
+
+    if let Some(chosen) = find_release(artist, title).await {
         if let Some(magnet) = chosen.magnet {
-            return add_torrent(&state, magnet).await;
+            add_torrent(state, magnet).await?;
+            return Ok(AcquireOutcome::Acquired);
         }
     }
 
-    // Then Soulseek, which carries what the public trackers do not.
     if let Some(base) = state.config.soulseek_url.clone() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if let Some(pick) =
-            find_soulseek_release(&client, &base, &artist, &title, expected_tracks).await
+            find_soulseek_release(&client, &base, artist, title, expected_tracks).await
         {
             info!(
                 "soulseek: chose {} audio file(s) from {} for {}",
@@ -669,12 +740,12 @@ async fn acquire(
             );
             if enqueue_soulseek(&client, &base, &pick).await {
                 info!("soulseek: enqueued a release into {}", pick.folder);
-                return Ok(Json(serde_json::json!({ "ok": true })));
+                return Ok(AcquireOutcome::Acquired);
             }
         }
     }
 
-    Err(StatusCode::NOT_FOUND)
+    Ok(AcquireOutcome::NotFound)
 }
 
 /// The track count of a release, from MusicBrainz (cached), for confidence.
@@ -702,7 +773,7 @@ async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<us
 async fn add_torrent(
     state: &AppState,
     magnet: String,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<(), StatusCode> {
     let client = reqwest::Client::new();
     let url = format!("{}/torrents", state.config.rqbit_url);
     let res = client
@@ -722,7 +793,7 @@ async fn add_torrent(
     }
 
     info!("acquired a release for a request");
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(())
 }
 
 /// Find the best indexer row for a release, trying a few query shapes.
@@ -1472,6 +1543,8 @@ struct SlskdFile {
     state: Option<String>,
     #[serde(default, rename = "isLocked")]
     is_locked: bool,
+    #[serde(default, rename = "bytesTransferred")]
+    bytes_transferred: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1903,6 +1976,350 @@ fn last_segment(directory: &str) -> String {
         .find(|segment| !segment.is_empty())
         .unwrap_or(directory)
         .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Requests, approval, gaps, and the live dashboard behind the admin screen
+// ---------------------------------------------------------------------------
+
+/// The WaveFlow session bearer decides who may do what. The sidecar asks the
+/// library server: an admin credential can list users, a normal one cannot.
+struct Identity {
+    admin: bool,
+}
+
+async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, StatusCode> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let url = format!(
+        "{}/api/v2/admin/users",
+        state.config.waveflow_url.trim_end_matches('/')
+    );
+    let response = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    match response.status().as_u16() {
+        200 => Ok(Identity { admin: true }),
+        403 => Ok(Identity { admin: false }),
+        401 => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if identify(state, headers).await?.admin {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_request_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("r{nanos}")
+}
+
+fn load_requests(data_dir: &std::path::Path) -> Vec<AcquireRequest> {
+    std::fs::read(data_dir.join("requests.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+async fn save_requests(state: &AppState, requests: &[AcquireRequest]) {
+    let path = state.config.data_dir.join("requests.json");
+    match serde_json::to_vec_pretty(requests) {
+        Ok(bytes) => {
+            if let Err(error) = tokio::fs::write(&path, bytes).await {
+                warn!("could not save requests to {}: {error}", path.display());
+            }
+        }
+        Err(error) => warn!("could not encode requests: {error}"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitRequest {
+    artist: String,
+    title: String,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    mbid: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+/// POST /request — anyone signed in. Admins acquire at once; everyone else is
+/// queued for approval.
+async fn submit_request(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SubmitRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let identity = identify(&state, &headers).await?;
+    let artist = body.artist.trim().to_string();
+    let title = body.title.trim().to_string();
+    if artist.is_empty() || title.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    if identity.admin {
+        let outcome = try_acquire(&state, &artist, &title, body.mbid.as_deref()).await?;
+        let status = match outcome {
+            AcquireOutcome::Acquired => "acquired",
+            AcquireOutcome::NotFound => "notfound",
+        };
+        return Ok(Json(serde_json::json!({ "status": status })));
+    }
+
+    let request = AcquireRequest {
+        id: new_request_id(),
+        artist,
+        title,
+        year: body.year,
+        mbid: body.mbid,
+        user: body.user,
+        status: "pending".to_string(),
+        created_at: now_ms(),
+        decided_by: None,
+    };
+    {
+        let mut requests = state.requests.write().await;
+        requests.insert(0, request.clone());
+        save_requests(&state, &requests).await;
+    }
+    info!(
+        "request pending: {} - {} (by {})",
+        request.artist,
+        request.title,
+        request.user.as_deref().unwrap_or("someone")
+    );
+    Ok(Json(serde_json::json!({
+        "status": "pending",
+        "id": request.id,
+    })))
+}
+
+/// GET /admin/stats — the dashboard's live series and totals.
+async fn admin_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    let history = state.stats.read().await.clone();
+    Ok(Json(serde_json::json!({ "history": history })))
+}
+
+/// GET /admin/requests — the approval queue, decisions, and gaps (notfound).
+async fn admin_requests(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    let requests = state.requests.read().await.clone();
+    Ok(Json(serde_json::json!({ "requests": requests })))
+}
+
+/// POST /admin/requests/:id/approve — acquire, then record the outcome.
+async fn approve_request(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    let (artist, title, mbid) = {
+        let requests = state.requests.read().await;
+        let request = requests
+            .iter()
+            .find(|request| request.id == id)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        (request.artist.clone(), request.title.clone(), request.mbid.clone())
+    };
+    let outcome = try_acquire(&state, &artist, &title, mbid.as_deref()).await?;
+    let status = match outcome {
+        AcquireOutcome::Acquired => "approved",
+        AcquireOutcome::NotFound => "notfound",
+    };
+    {
+        let mut requests = state.requests.write().await;
+        if let Some(request) = requests.iter_mut().find(|request| request.id == id) {
+            request.status = status.to_string();
+            request.decided_by = Some("admin".to_string());
+        }
+        save_requests(&state, &requests).await;
+    }
+    Ok(Json(serde_json::json!({ "status": status })))
+}
+
+/// POST /admin/requests/:id/refuse — decline without acquiring.
+async fn refuse_request(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    let mut requests = state.requests.write().await;
+    let request = requests
+        .iter_mut()
+        .find(|request| request.id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    request.status = "refused".to_string();
+    request.decided_by = Some("admin".to_string());
+    save_requests(&state, &requests).await;
+    Ok(Json(serde_json::json!({ "status": "refused" })))
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard sampling
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct RqbitSessionStats {
+    #[serde(default)]
+    counters: RqbitCounters,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RqbitCounters {
+    #[serde(default)]
+    fetched_bytes: u64,
+    #[serde(default)]
+    uploaded_bytes: u64,
+}
+
+/// Poll rqbit and slskd every two seconds, keeping an hour of history.
+async fn stats_loop(state: AppState) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut previous = std::time::Instant::now();
+    // `None` until the first reading, so a restart does not count every byte
+    // the client has ever fetched as one two-second spike.
+    let mut previous_down: Option<u64> = None;
+    let mut previous_up: Option<u64> = None;
+    // Totals stay monotonic: slskd clears finished transfers, which would
+    // otherwise make the sum drop and the "downloaded" figure fall.
+    let mut total_down = 0u64;
+    let mut total_up = 0u64;
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let mut down = 0u64;
+        let mut up = 0u64;
+        let mut active = 0u32;
+        let mut queued = 0u32;
+
+        if let Ok(response) = client
+            .get(format!("{}/stats", state.config.rqbit_url))
+            .send()
+            .await
+        {
+            if let Ok(stats) = response.json::<RqbitSessionStats>().await {
+                down += stats.counters.fetched_bytes;
+                up += stats.counters.uploaded_bytes;
+            }
+        }
+        if let Ok(response) = client
+            .get(format!("{}/torrents", state.config.rqbit_url))
+            .send()
+            .await
+        {
+            if let Ok(list) = response.json::<RqbitTorrentList>().await {
+                active += list.torrents.len() as u32;
+            }
+        }
+        if let Some(base) = &state.config.soulseek_url {
+            if let Ok(response) = client
+                .get(format!("{base}/api/v0/transfers/downloads"))
+                .send()
+                .await
+            {
+                if let Ok(users) = response.json::<Vec<SlskdUserDownloads>>().await {
+                    for user in users {
+                        for directory in user.directories {
+                            for file in directory.files {
+                                down += file.bytes_transferred;
+                                let state = file
+                                    .state
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if state.contains("inprogress") {
+                                    active += 1;
+                                } else if state.contains("queued") {
+                                    queued += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let elapsed = previous.elapsed().as_secs_f64().max(0.1);
+        previous = std::time::Instant::now();
+        let delta_down = previous_down
+            .map(|seen| down.saturating_sub(seen))
+            .unwrap_or(0);
+        let delta_up = previous_up
+            .map(|seen| up.saturating_sub(seen))
+            .unwrap_or(0);
+        if previous_down.is_none() {
+            total_down = down;
+            total_up = up;
+        } else {
+            total_down = total_down.saturating_add(delta_down);
+            total_up = total_up.saturating_add(delta_up);
+        }
+        let down_bps = (delta_down as f64 / elapsed) as u64;
+        let up_bps = (delta_up as f64 / elapsed) as u64;
+        previous_down = Some(down);
+        previous_up = Some(up);
+
+        let sample = StatSample {
+            t: now_ms(),
+            down_bps,
+            up_bps,
+            active,
+            queued,
+            down_bytes: total_down,
+            up_bytes: total_up,
+        };
+        let mut history = state.stats.write().await;
+        history.push(sample);
+        if history.len() > 1800 {
+            history.remove(0);
+        }
+    }
 }
 
 #[cfg(test)]
