@@ -9,8 +9,11 @@ use axum::{
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -24,6 +27,15 @@ struct Config {
     rqbit_url: String,
     /// Directory for downloads and session state.
     data_dir: std::path::PathBuf,
+    /// Where finished torrents are filed for the library to scan. `None`
+    /// disables importing: files stay in the download directory.
+    import_dir: Option<std::path::PathBuf>,
+    /// WaveFlow server base URL, for triggering a scan after an import.
+    waveflow_url: String,
+    /// File holding a WaveFlow admin API token (used to trigger scans).
+    waveflow_token_file: Option<std::path::PathBuf>,
+    /// How often the importer looks for finished torrents.
+    import_interval_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -72,12 +84,29 @@ async fn main() -> Result<()> {
         listen: cli.listen.clone(),
         rqbit_url: cli.rqbit_url.clone(),
         data_dir: cli.data_dir.clone(),
+        import_dir: cli.import_dir.clone(),
+        waveflow_url: cli.waveflow_url.clone(),
+        waveflow_token_file: cli.waveflow_token_file.clone(),
+        import_interval_secs: cli.import_interval_secs,
     };
 
     let state = AppState {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
     };
+
+    // The importer moves finished torrents into the library's folder and asks
+    // WaveFlow to scan it. Off unless a folder is named, so a sidecar with no
+    // library keeps behaving as before.
+    if let Some(import_dir) = config.import_dir.clone() {
+        info!(
+            "importing finished torrents into {} (every {}s)",
+            import_dir.display(),
+            config.import_interval_secs
+        );
+        let import_state = state.clone();
+        tokio::spawn(async move { import_loop(import_state).await });
+    }
 
     let app = Router::new()
         .route("/", get(ask_ui))
@@ -115,6 +144,23 @@ struct Cli {
 
     #[arg(long, default_value = "/data/waveflow-acquisition", env = "WAVEFLOW_ACQ_DATA_DIR")]
     data_dir: std::path::PathBuf,
+
+    /// Move finished torrents here and ask WaveFlow to scan it. Unset disables
+    /// importing.
+    #[arg(long, env = "WAVEFLOW_ACQ_IMPORT_DIR")]
+    import_dir: Option<std::path::PathBuf>,
+
+    #[arg(long, default_value = "http://127.0.0.1:4533", env = "WAVEFLOW_ACQ_WAVEFLOW_URL")]
+    waveflow_url: String,
+
+    /// File with a WaveFlow admin API token, used to trigger a scan after an
+    /// import. Without it the importer still moves files; the library picks
+    /// them up on its next scheduled scan.
+    #[arg(long, env = "WAVEFLOW_ACQ_WAVEFLOW_TOKEN_FILE")]
+    waveflow_token_file: Option<std::path::PathBuf>,
+
+    #[arg(long, default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
+    import_interval_secs: u64,
 }
 
 /// GET / — the local ask UI.
@@ -331,4 +377,253 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+// ---------------------------------------------------------------------------
+// Importer: move finished torrents into the library, then ask WaveFlow to scan
+// ---------------------------------------------------------------------------
+
+/// The rqbit `/torrents` list, reduced to what the importer reads.
+#[derive(Debug, Deserialize)]
+struct RqbitTorrentList {
+    torrents: Vec<RqbitTorrentLite>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RqbitTorrentLite {
+    info_hash: String,
+}
+
+/// The subset of `/torrents/{id}/stats/v1` the importer decides on.
+#[derive(Debug, Deserialize)]
+struct RqbitStats {
+    state: String,
+    finished: bool,
+}
+
+/// The subset of `/torrents/{id}` (TorrentDetails) the importer moves.
+#[derive(Debug, Deserialize)]
+struct RqbitDetails {
+    output_folder: String,
+    files: Vec<RqbitFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RqbitFile {
+    components: Vec<String>,
+    included: bool,
+}
+
+/// A WaveFlow library, reduced to its id for the scan call.
+#[derive(Debug, Deserialize)]
+struct WaveflowLibrary {
+    id: String,
+}
+
+/// Poll rqbit forever, filing each finished torrent and rescanning the library.
+async fn import_loop(state: AppState) {
+    let Some(import_dir) = state.config.import_dir.clone() else {
+        return;
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    // Torrents already filed this run. A torrent is forgotten from rqbit after
+    // its files move, so this only guards the window between moving and
+    // forgetting; across restarts the rqbit list is the source of truth.
+    let mut imported: HashSet<String> = HashSet::new();
+    let interval = state.config.import_interval_secs.max(5);
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        match import_once(&client, &state, &import_dir, &mut imported).await {
+            Ok(true) => trigger_scan(&client, &state).await,
+            Ok(false) => {}
+            Err(error) => warn!("import pass failed: {error}"),
+        }
+    }
+}
+
+/// One pass: file every finished torrent, returning whether anything moved.
+async fn import_once(
+    client: &reqwest::Client,
+    state: &AppState,
+    import_dir: &PathBuf,
+    imported: &mut HashSet<String>,
+) -> Result<bool> {
+    let list_url = format!("{}/torrents", state.config.rqbit_url);
+    let list: RqbitTorrentList = client
+        .get(&list_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let mut moved_any = false;
+    for torrent in list.torrents {
+        if imported.contains(&torrent.info_hash) {
+            continue;
+        }
+
+        let stats_url = format!(
+            "{}/torrents/{}/stats/v1",
+            state.config.rqbit_url, torrent.info_hash
+        );
+        let stats: RqbitStats = match client.get(&stats_url).send().await {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => match response.json().await {
+                    Ok(stats) => stats,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            },
+            Err(_) => continue,
+        };
+        if !stats.finished || stats.state == "error" {
+            continue;
+        }
+
+        let details_url = format!("{}/torrents/{}", state.config.rqbit_url, torrent.info_hash);
+        let details: RqbitDetails = client
+            .get(&details_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        // Stop writing before taking the files away from under it.
+        let _ = client
+            .post(format!(
+                "{}/torrents/{}/pause",
+                state.config.rqbit_url, torrent.info_hash
+            ))
+            .send()
+            .await;
+
+        let mut moved = 0u32;
+        for file in &details.files {
+            if !file.included {
+                continue;
+            }
+            let relative: PathBuf = file.components.iter().collect();
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let source = PathBuf::from(&details.output_folder).join(&relative);
+            if !source.exists() {
+                continue;
+            }
+            let destination = import_dir.join(&relative);
+            if let Some(parent) = destination.parent() {
+                if let Err(error) = tokio::fs::create_dir_all(parent).await {
+                    warn!("import: mkdir {} failed: {error}", parent.display());
+                    continue;
+                }
+            }
+            // Same filesystem by design (import dir and downloads both live
+            // under the data root), but fall back to copy+remove if not.
+            let filed = match tokio::fs::rename(&source, &destination).await {
+                Ok(()) => Ok(()),
+                Err(rename_error) => match tokio::fs::copy(&source, &destination).await {
+                    Ok(_) => {
+                        let _ = tokio::fs::remove_file(&source).await;
+                        Ok(())
+                    }
+                    Err(copy_error) => Err(format!(
+                        "rename ({rename_error}) and copy ({copy_error}) both failed"
+                    )),
+                },
+            };
+            match filed {
+                Ok(()) => moved += 1,
+                Err(error) => warn!(
+                    "import: {} -> {} failed: {error}",
+                    source.display(),
+                    destination.display()
+                ),
+            }
+        }
+
+        if moved > 0 {
+            // Keep the torrent's row out of the way; its files have left the
+            // download folder, so it can no longer seed them.
+            let _ = client
+                .post(format!(
+                    "{}/torrents/{}/forget",
+                    state.config.rqbit_url, torrent.info_hash
+                ))
+                .send()
+                .await;
+            imported.insert(torrent.info_hash.clone());
+            moved_any = true;
+            info!(
+                "imported {moved} file(s) from torrent {}",
+                torrent.info_hash
+            );
+        }
+    }
+
+    Ok(moved_any)
+}
+
+/// Ask WaveFlow to scan every library, so the files just filed appear at once
+/// rather than at the next scheduled scan. Best effort: without a token the
+/// files are still filed, and the periodic scan still finds them.
+async fn trigger_scan(client: &reqwest::Client, state: &AppState) {
+    let Some(token_file) = state.config.waveflow_token_file.as_ref() else {
+        return;
+    };
+    let token = match tokio::fs::read_to_string(token_file).await {
+        Ok(token) => token.trim().to_string(),
+        Err(error) => {
+            warn!("import: could not read WaveFlow token: {error}");
+            return;
+        }
+    };
+    if token.is_empty() {
+        return;
+    }
+    let base = state.config.waveflow_url.trim_end_matches('/');
+    let libraries: Vec<WaveflowLibrary> = match client
+        .get(format!("{base}/api/v2/libraries"))
+        .bearer_auth(&token)
+        .send()
+        .await
+    {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => match response.json().await {
+                Ok(libraries) => libraries,
+                Err(error) => {
+                    warn!("import: could not parse WaveFlow libraries: {error}");
+                    return;
+                }
+            },
+            Err(error) => {
+                warn!("import: WaveFlow libraries refused: {error}");
+                return;
+            }
+        },
+        Err(error) => {
+            warn!("import: WaveFlow unreachable: {error}");
+            return;
+        }
+    };
+
+    let mut scanned = 0;
+    for library in &libraries {
+        if client
+            .post(format!("{base}/api/v2/libraries/{}/scans", library.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map(|response| response.status().is_success())
+            .unwrap_or(false)
+        {
+            scanned += 1;
+        }
+    }
+    info!("import: asked WaveFlow to scan {scanned} library(ies)");
 }
