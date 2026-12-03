@@ -38,6 +38,10 @@ struct Config {
     waveflow_token_file: Option<std::path::PathBuf>,
     /// How often the importer looks for finished torrents.
     import_interval_secs: u64,
+    /// slskd base URL (loopback). `None` when Soulseek is not configured.
+    soulseek_url: Option<String>,
+    /// Directory ClamAV-quarantined files are moved to.
+    quarantine_dir: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +51,18 @@ struct AppState {
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
     /// Release-group details already fetched, keyed by mbid.
     releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
+    /// Soulseek downloads enqueued for a release, awaiting import.
+    soulseek_batches: Arc<RwLock<Vec<SoulseekBatch>>>,
+}
+
+/// One Soulseek download batch: the release it serves, the remote files asked
+/// for, and the library folder they should land in.
+#[derive(Debug, Clone)]
+struct SoulseekBatch {
+    folder: String,
+    /// (username, remote filename, size) as enqueued.
+    files: Vec<(String, String, u64)>,
+    created_at: std::time::Instant,
 }
 
 /// One MusicBrainz release group, as the web client presents it. No torrent,
@@ -122,12 +138,18 @@ async fn main() -> Result<()> {
         waveflow_url: cli.waveflow_url.clone(),
         waveflow_token_file: cli.waveflow_token_file.clone(),
         import_interval_secs: cli.import_interval_secs,
+        soulseek_url: {
+            let url = cli.soulseek_url.trim().trim_end_matches('/').to_string();
+            if url.is_empty() { None } else { Some(url) }
+        },
+        quarantine_dir: cli.data_dir.join("quarantine"),
     };
 
     let state = AppState {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
         releases: Arc::new(RwLock::new(HashMap::new())),
+        soulseek_batches: Arc::new(RwLock::new(Vec::new())),
     };
 
     // The importer moves finished torrents into the library's folder and asks
@@ -198,6 +220,11 @@ struct Cli {
 
     #[arg(long = "import-interval", default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
     import_interval_secs: u64,
+
+    /// slskd base URL (loopback), e.g. http://127.0.0.1:5030. Empty disables
+    /// Soulseek.
+    #[arg(long, default_value = "", env = "WAVEFLOW_ACQ_SOULSEEK_URL")]
+    soulseek_url: String,
 }
 
 /// GET / — the local ask UI.
@@ -614,32 +641,95 @@ async fn acquire(
     State(state): State<Arc<AppState>>,
     Json(params): Json<AcquireParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let magnet = match params
+    // A pasted magnet is the manual fallback and goes straight to rqbit.
+    if let Some(magnet) = params
         .magnet
         .as_deref()
         .map(str::trim)
         .filter(|magnet| !magnet.is_empty())
     {
-        Some(magnet) => magnet.to_string(),
-        None => {
-            let artist = params.artist.as_deref().unwrap_or("").trim();
-            let title = params.title.as_deref().unwrap_or("").trim();
-            if artist.is_empty() || title.is_empty() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            let chosen = find_release(artist, title)
-                .await
-                .ok_or(StatusCode::NOT_FOUND)?;
-            chosen.magnet.clone().ok_or(StatusCode::BAD_GATEWAY)?
-        }
-    };
+        return add_torrent(&state, magnet.to_string()).await;
+    }
 
+    let artist = params.artist.as_deref().unwrap_or("").trim().to_string();
+    let title = params.title.as_deref().unwrap_or("").trim().to_string();
+    if artist.is_empty() || title.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let expected_tracks = expected_track_count(&state, params.mbid.as_deref()).await;
+
+    // Torrents first (fast and usually well-seeded) — only a confident match.
+    if let Some(chosen) = find_release(&artist, &title).await {
+        if let Some(magnet) = chosen.magnet {
+            return add_torrent(&state, magnet).await;
+        }
+    }
+
+    // Then Soulseek, which carries what the public trackers do not.
+    if let Some(base) = state.config.soulseek_url.clone() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if let Some(pick) =
+            find_soulseek_release(&client, &base, &artist, &title, expected_tracks).await
+        {
+            if enqueue_soulseek(&client, &base, &pick).await {
+                let files = pick
+                    .files
+                    .iter()
+                    .map(|(filename, size)| (pick.username.clone(), filename.clone(), *size))
+                    .collect();
+                state
+                    .soulseek_batches
+                    .write()
+                    .await
+                    .push(SoulseekBatch {
+                        folder: pick.folder.clone(),
+                        files,
+                        created_at: std::time::Instant::now(),
+                    });
+                info!("soulseek: enqueued a release into {}", pick.folder);
+                return Ok(Json(serde_json::json!({ "ok": true })));
+            }
+        }
+    }
+
+    Err(StatusCode::NOT_FOUND)
+}
+
+/// The track count of a release, from MusicBrainz (cached), for confidence.
+async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<usize> {
+    let mbid = mbid.filter(|mbid| is_valid_mbid(mbid))?;
+    if let Some(cached) = state.releases.read().await.get(mbid) {
+        return Some(cached.tracks.len()).filter(|count| *count > 0);
+    }
+    let client = musicbrainz_client().ok()?;
+    match fetch_release_detail(&client, mbid).await {
+        Ok(detail) => {
+            let count = detail.tracks.len();
+            state
+                .releases
+                .write()
+                .await
+                .insert(mbid.to_string(), detail);
+            Some(count).filter(|count| *count > 0)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Hand a magnet to rqbit. rqbit reads it as the request body, not JSON.
+async fn add_torrent(
+    state: &AppState,
+    magnet: String,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let client = reqwest::Client::new();
     let url = format!("{}/torrents", state.config.rqbit_url);
     let res = client
         .post(&url)
         .header("content-type", "text/plain")
-        .body(magnet.clone())
+        .body(magnet)
         .send()
         .await
         .map_err(|err| {
@@ -653,7 +743,6 @@ async fn acquire(
     }
 
     info!("acquired a release for a request");
-    // The caller only needs to know it was accepted.
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -979,10 +1068,21 @@ async fn import_loop(state: AppState) {
 
     loop {
         tokio::time::sleep(Duration::from_secs(interval)).await;
+        let mut moved = false;
         match import_once(&client, &state, &import_dir, &mut imported).await {
-            Ok(true) => trigger_scan(&client, &state).await,
+            Ok(true) => moved = true,
             Ok(false) => {}
-            Err(error) => warn!("import pass failed: {error}"),
+            Err(error) => warn!("torrent import pass failed: {error}"),
+        }
+        if state.config.soulseek_url.is_some() {
+            match import_soulseek(&client, &state, &import_dir).await {
+                Ok(true) => moved = true,
+                Ok(false) => {}
+                Err(error) => warn!("soulseek import pass failed: {error}"),
+            }
+        }
+        if moved {
+            trigger_scan(&client, &state).await;
         }
     }
 }
@@ -1062,6 +1162,11 @@ async fn import_once(
             }
             let source = PathBuf::from(&details.output_folder).join(&relative);
             if !source.exists() {
+                continue;
+            }
+            // Only audio that passes ClamAV and ffprobe may enter the library.
+            // Anything else stays behind (and is never executed or imported).
+            if !validate_staged(&source, &state.config.quarantine_dir).await {
                 continue;
             }
             let destination = match source.strip_prefix(&downloads_root) {
@@ -1185,6 +1290,568 @@ async fn trigger_scan(client: &reqwest::Client, state: &AppState) {
     info!("import: asked WaveFlow to scan {scanned} library(ies)");
 }
 
+// ---------------------------------------------------------------------------
+// Safety: only real, ClamAV-clean audio ever enters the library
+// ---------------------------------------------------------------------------
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "alac", "ape", "wv", "aiff", "aif", "wav", "mp3", "m4a", "aac", "ogg", "oga",
+    "opus", "dsf", "dff", "wma", "mpc",
+];
+const FORBIDDEN_EXTENSIONS: &[&str] = &[
+    "exe", "scr", "bat", "cmd", "com", "msi", "vbs", "js", "jse", "jar", "ps1", "dll", "sh",
+    "bin", "app", "apk", "iso", "img", "dmg", "lnk", "reg", "pif", "hta", "cpl", "wsf",
+];
+const FORBIDDEN_TOKENS: &[&str] = &[
+    "keygen", "crack", "serial", "warez", "password", "passwd", "activator", "patcher",
+    "keymaker",
+];
+
+fn extension_of(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_audio_name(name: &str) -> bool {
+    AUDIO_EXTENSIONS.contains(&extension_of(name).as_str())
+}
+
+fn is_forbidden_name(name: &str) -> bool {
+    if FORBIDDEN_EXTENSIONS.contains(&extension_of(name).as_str()) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    FORBIDDEN_TOKENS.iter().any(|token| lower.contains(token))
+}
+
+fn audio_file_size_ok(bytes: u64) -> bool {
+    (60 * 1024..=8 * 1024 * 1024 * 1024).contains(&bytes)
+}
+
+/// `Ok(true)` clean, `Ok(false)` infected, `Err` scanner unavailable.
+async fn clamav_clean(path: &std::path::Path) -> anyhow::Result<bool> {
+    let output = tokio::process::Command::new("clamdscan")
+        .arg("--no-summary")
+        .arg("--fdpass")
+        .arg(path)
+        .output()
+        .await?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => anyhow::bail!(
+            "clamdscan exited {other:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+async fn has_audio_stream(path: &std::path::Path) -> bool {
+    match tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .await
+    {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).contains("audio"),
+        Err(_) => false,
+    }
+}
+
+/// Whether a staged file may be imported. On infection or a non-audio file it
+/// is quarantined; when the scanner is unavailable it is refused and left in
+/// place, so a missing daemon blocks imports rather than letting them through.
+async fn validate_staged(source: &std::path::Path, quarantine: &std::path::Path) -> bool {
+    let name = source.to_string_lossy().to_string();
+    if !is_audio_name(&name) || is_forbidden_name(&name) {
+        return false;
+    }
+    match source.metadata() {
+        Ok(meta) if audio_file_size_ok(meta.len()) => {}
+        _ => return false,
+    }
+    match clamav_clean(source).await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!("import: ClamAV flagged {}; quarantining", source.display());
+            quarantine_file(source, quarantine).await;
+            return false;
+        }
+        Err(error) => {
+            warn!(
+                "import: ClamAV unavailable for {} ({error}); refusing to import",
+                source.display()
+            );
+            return false;
+        }
+    }
+    if !has_audio_stream(source).await {
+        warn!("import: {} is not readable audio; quarantining", source.display());
+        quarantine_file(source, quarantine).await;
+        return false;
+    }
+    true
+}
+
+async fn quarantine_file(source: &std::path::Path, quarantine: &std::path::Path) {
+    if let Err(error) = tokio::fs::create_dir_all(quarantine).await {
+        warn!(
+            "import: could not create quarantine {}: {error}",
+            quarantine.display()
+        );
+        return;
+    }
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let target = quarantine.join(format!("{stamp}-{name}"));
+    if let Err(error) = tokio::fs::rename(source, &target).await {
+        warn!("import: could not quarantine {}: {error}", source.display());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Soulseek via slskd
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct SlskdSearch {
+    id: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    responses: Vec<SlskdResponse>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SlskdResponse {
+    username: String,
+    #[serde(default)]
+    files: Vec<SlskdFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SlskdFile {
+    filename: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlskdUserDownloads {
+    username: String,
+    #[serde(default)]
+    directories: Vec<SlskdDirectory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlskdDirectory {
+    #[serde(default)]
+    files: Vec<SlskdFile>,
+}
+
+#[derive(Debug, Serialize)]
+struct SlskdDownloadRequest {
+    filename: String,
+    size: u64,
+}
+
+struct SoulseekPick {
+    username: String,
+    folder: String,
+    files: Vec<(String, u64)>,
+}
+
+fn path_escape(value: &str) -> String {
+    urlencoding(value).replace('+', "%20")
+}
+
+/// Run a slskd search and return its responses (empty on any failure).
+async fn soulseek_search(
+    client: &reqwest::Client,
+    base: &str,
+    query: &str,
+) -> Vec<SlskdResponse> {
+    let created = match client
+        .post(format!("{base}/api/v0/searches"))
+        .json(&serde_json::json!({ "searchText": query }))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {
+            match response.json::<SlskdSearch>().await {
+                Ok(search) => search,
+                Err(error) => {
+                    warn!("slskd search parse failed: {error}");
+                    return Vec::new();
+                }
+            }
+        }
+        Ok(response) => {
+            warn!("slskd search returned {}", response.status());
+            return Vec::new();
+        }
+        Err(error) => {
+            warn!("slskd search failed: {error}");
+            return Vec::new();
+        }
+    };
+
+    let id = created.id;
+    let get_url = format!("{base}/api/v0/searches/{id}?includeResponses=true");
+    let mut responses = Vec::new();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let current: SlskdSearch = match client.get(&get_url).send().await {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => match response.json().await {
+                    Ok(search) => search,
+                    Err(_) => continue,
+                },
+                Err(_) => break,
+            },
+            Err(_) => break,
+        };
+        responses = current.responses;
+        if current
+            .state
+            .as_deref()
+            .map(|state| state.eq_ignore_ascii_case("Completed"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+    let _ = client
+        .delete(format!("{base}/api/v0/searches/{id}"))
+        .send()
+        .await;
+    responses
+}
+
+/// Choose the safest, best-matching directory: all audio, none forbidden, a
+/// plausible size, the artist and at least half the album's words, and — when
+/// known — the right number of tracks (±1). Prefer lossless.
+fn pick_soulseek(
+    responses: &[SlskdResponse],
+    artist: &str,
+    title: &str,
+    expected_tracks: Option<usize>,
+) -> Option<SoulseekPick> {
+    let artist_token = first_token(artist);
+    let title_tokens = significant_tokens(title);
+    let needed = (title_tokens.len() + 1) / 2;
+    let mut best: Option<(i64, SoulseekPick)> = None;
+
+    for response in responses {
+        let mut by_dir: HashMap<String, Vec<&SlskdFile>> = HashMap::new();
+        for file in &response.files {
+            let normalized = file.filename.replace('\\', "/");
+            let dir = std::path::Path::new(&normalized)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            by_dir.entry(dir).or_default().push(file);
+        }
+
+        for (dir, files) in by_dir {
+            if files.is_empty() {
+                continue;
+            }
+            // Safety gates: every file audio, nothing forbidden, sane sizes.
+            if files
+                .iter()
+                .any(|f| !is_audio_name(&f.filename) || is_forbidden_name(&f.filename))
+            {
+                continue;
+            }
+            if files.iter().any(|f| !audio_file_size_ok(f.size)) {
+                continue;
+            }
+            if let Some(expected) = expected_tracks.filter(|expected| *expected > 0) {
+                if (expected as i64 - files.len() as i64).abs() > 1 {
+                    continue;
+                }
+            }
+            let haystack = format!(
+                "{} {}",
+                normalize(&dir),
+                files
+                    .iter()
+                    .map(|f| normalize(&f.filename))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            if !artist_token.is_empty() && !haystack.contains(&artist_token) {
+                continue;
+            }
+            let hits = title_tokens
+                .iter()
+                .filter(|token| haystack.contains(token.as_str()))
+                .count();
+            if !title_tokens.is_empty() && hits < needed.max(1) {
+                continue;
+            }
+            let quality = files
+                .iter()
+                .map(|f| extension_of(&f.filename))
+                .map(|ext| match ext.as_str() {
+                    "flac" | "alac" | "ape" | "wv" | "aiff" | "aif" | "dsf" | "dff" => 3,
+                    "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" => 1,
+                    _ => 2,
+                })
+                .max()
+                .unwrap_or(0);
+            let track_penalty = expected_tracks
+                .map(|expected| (expected as i64 - files.len() as i64).abs())
+                .unwrap_or(0);
+            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;
+            let pick = SoulseekPick {
+                username: response.username.clone(),
+                folder: sanitize_folder(&format!("{artist} - {title}")),
+                files: files.iter().map(|f| (f.filename.clone(), f.size)).collect(),
+            };
+            if best
+                .as_ref()
+                .map(|(score_best, _)| score > *score_best)
+                .unwrap_or(true)
+            {
+                best = Some((score, pick));
+            }
+        }
+    }
+    best.map(|(_, pick)| pick)
+}
+
+fn sanitize_folder(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+async fn find_soulseek_release(
+    client: &reqwest::Client,
+    base: &str,
+    artist: &str,
+    title: &str,
+    expected_tracks: Option<usize>,
+) -> Option<SoulseekPick> {
+    for query in [format!("{artist} {title}"), artist.to_string()] {
+        let responses = soulseek_search(client, base, &query).await;
+        if let Some(pick) = pick_soulseek(&responses, artist, title, expected_tracks) {
+            return Some(pick);
+        }
+    }
+    None
+}
+
+async fn enqueue_soulseek(
+    client: &reqwest::Client,
+    base: &str,
+    pick: &SoulseekPick,
+) -> bool {
+    let url = format!(
+        "{base}/api/v0/transfers/downloads/{}",
+        path_escape(&pick.username)
+    );
+    let body: Vec<SlskdDownloadRequest> = pick
+        .files
+        .iter()
+        .map(|(filename, size)| SlskdDownloadRequest {
+            filename: filename.clone(),
+            size: *size,
+        })
+        .collect();
+    match client.post(&url).json(&body).send().await {
+        Ok(response) if response.status().is_success() => true,
+        Ok(response) => {
+            warn!("slskd enqueue returned {}", response.status());
+            false
+        }
+        Err(error) => {
+            warn!("slskd enqueue failed: {error}");
+            false
+        }
+    }
+}
+
+fn basename(name: &str) -> String {
+    std::path::Path::new(&name.replace('\\', "/"))
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn collect_files_sync(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files_sync(&path, out);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Import finished Soulseek downloads: once every enqueued file has succeeded,
+/// validate the matching local files and file them into the library folder.
+async fn import_soulseek(
+    client: &reqwest::Client,
+    state: &AppState,
+    import_dir: &std::path::Path,
+) -> Result<bool> {
+    let Some(base) = state.config.soulseek_url.clone() else {
+        return Ok(false);
+    };
+    let batches: Vec<SoulseekBatch> = state.soulseek_batches.read().await.clone();
+    if batches.is_empty() {
+        return Ok(false);
+    }
+    let users: Vec<SlskdUserDownloads> = match client
+        .get(format!("{base}/api/v0/transfers/downloads"))
+        .send()
+        .await
+    {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => match response.json().await {
+                Ok(users) => users,
+                Err(_) => return Ok(false),
+            },
+            Err(_) => return Ok(false),
+        },
+        Err(_) => return Ok(false),
+    };
+
+    let mut states: HashMap<(String, String), String> = HashMap::new();
+    for user in &users {
+        for directory in &user.directories {
+            for file in &directory.files {
+                if let Some(state) = &file.state {
+                    states.insert(
+                        (user.username.clone(), file.filename.clone()),
+                        state.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    let downloads_root = state.config.data_dir.join("soulseek");
+    let mut keep = Vec::new();
+    let mut moved_any = false;
+
+    for batch in batches {
+        let status = |file: &(String, String, u64)| {
+            states
+                .get(&(file.0.clone(), file.1.clone()))
+                .cloned()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let all_succeeded = batch.files.iter().all(|file| {
+            let state = status(file);
+            state == "succeeded" || state == "completed"
+        });
+        let any_failed = batch.files.iter().any(|file| {
+            matches!(
+                status(file).as_str(),
+                "errored" | "cancelled" | "timedout" | "rejected" | "aborted"
+            )
+        });
+        let stale = batch.created_at.elapsed() > Duration::from_secs(24 * 3600);
+
+        if !all_succeeded {
+            if any_failed || stale {
+                warn!("soulseek: dropping failed or stale batch {}", batch.folder);
+            } else {
+                keep.push(batch);
+            }
+            continue;
+        }
+
+        let wanted: HashSet<String> = batch
+            .files
+            .iter()
+            .map(|(_, filename, _)| basename(filename).to_ascii_lowercase())
+            .collect();
+        let mut local = Vec::new();
+        collect_files_sync(&downloads_root, &mut local);
+
+        let mut moved = 0u32;
+        for path in local {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !wanted.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            if !validate_staged(&path, &state.config.quarantine_dir).await {
+                continue;
+            }
+            let destination = import_dir.join(&batch.folder).join(&name);
+            if let Some(parent) = destination.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let filed = match tokio::fs::rename(&path, &destination).await {
+                Ok(()) => true,
+                Err(_) => {
+                    tokio::fs::copy(&path, &destination).await.is_ok() && {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        true
+                    }
+                }
+            };
+            if filed {
+                moved += 1;
+            }
+        }
+
+        if moved > 0 {
+            moved_any = true;
+            info!(
+                "soulseek: imported {moved} file(s) into {}",
+                batch.folder
+            );
+        } else if !stale {
+            keep.push(batch);
+        }
+    }
+
+    *state.soulseek_batches.write().await = keep;
+    Ok(moved_any)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,5 +1898,25 @@ mod tests {
     fn normalize_keeps_alphanumerics_and_collapses_punctuation() {
         assert_eq!(normalize("Burial - Untrue [FLAC]"), "burial untrue flac");
         assert_eq!(first_token("The Machete - Untrue"), "the");
+    }
+
+    #[test]
+    fn only_audio_extensions_are_importable() {
+        assert!(is_audio_name("01 - Archangel.flac"));
+        assert!(is_audio_name("track.MP3"));
+        assert!(is_audio_name("song.opus"));
+        assert!(!is_audio_name("cover.jpg"));
+        assert!(!is_audio_name("setup.exe"));
+        assert!(!is_audio_name("album.zip"));
+        assert!(!is_audio_name("no-extension"));
+    }
+
+    #[test]
+    fn executables_and_cracks_are_forbidden() {
+        assert!(is_forbidden_name("album/setup.exe"));
+        assert!(is_forbidden_name("crack/readme.nfo"));
+        assert!(is_forbidden_name("Album FLAC keygen"));
+        assert!(is_forbidden_name("bonus.scr"));
+        assert!(!is_forbidden_name("01 - Archangel.flac"));
     }
 }
