@@ -51,18 +51,6 @@ struct AppState {
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
     /// Release-group details already fetched, keyed by mbid.
     releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
-    /// Soulseek downloads enqueued for a release, awaiting import.
-    soulseek_batches: Arc<RwLock<Vec<SoulseekBatch>>>,
-}
-
-/// One Soulseek download batch: the release it serves, the remote files asked
-/// for, and the library folder they should land in.
-#[derive(Debug, Clone)]
-struct SoulseekBatch {
-    folder: String,
-    /// (username, remote filename, size) as enqueued.
-    files: Vec<(String, String, u64)>,
-    created_at: std::time::Instant,
 }
 
 /// One MusicBrainz release group, as the web client presents it. No torrent,
@@ -149,7 +137,6 @@ async fn main() -> Result<()> {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
         releases: Arc::new(RwLock::new(HashMap::new())),
-        soulseek_batches: Arc::new(RwLock::new(Vec::new())),
     };
 
     // The importer moves finished torrents into the library's folder and asks
@@ -681,20 +668,6 @@ async fn acquire(
                 pick.folder
             );
             if enqueue_soulseek(&client, &base, &pick).await {
-                let files = pick
-                    .files
-                    .iter()
-                    .map(|(filename, size)| (pick.username.clone(), filename.clone(), *size))
-                    .collect();
-                state
-                    .soulseek_batches
-                    .write()
-                    .await
-                    .push(SoulseekBatch {
-                        folder: pick.folder.clone(),
-                        files,
-                        created_at: std::time::Instant::now(),
-                    });
                 info!("soulseek: enqueued a release into {}", pick.folder);
                 return Ok(Json(serde_json::json!({ "ok": true })));
             }
@@ -1474,6 +1447,8 @@ struct SlskdUserDownloads {
 #[derive(Debug, Deserialize)]
 struct SlskdDirectory {
     #[serde(default)]
+    directory: String,
+    #[serde(default)]
     files: Vec<SlskdFile>,
 }
 
@@ -1760,10 +1735,6 @@ async fn import_soulseek(
     let Some(base) = state.config.soulseek_url.clone() else {
         return Ok(false);
     };
-    let batches: Vec<SoulseekBatch> = state.soulseek_batches.read().await.clone();
-    if batches.is_empty() {
-        return Ok(false);
-    }
     let users: Vec<SlskdUserDownloads> = match client
         .get(format!("{base}/api/v0/transfers/downloads"))
         .send()
@@ -1779,104 +1750,104 @@ async fn import_soulseek(
         Err(_) => return Ok(false),
     };
 
-    let mut states: HashMap<(String, String), String> = HashMap::new();
+    let downloads_root = state.config.data_dir.join("soulseek");
+    let mut moved_any = false;
+    let mut completed_any = false;
+
     for user in &users {
         for directory in &user.directories {
-            for file in &directory.files {
-                if let Some(state) = &file.state {
-                    states.insert(
-                        (user.username.clone(), file.filename.clone()),
-                        state.clone(),
-                    );
+            // Only the audio in a folder matters; metadata (.log/.cue/.nfo)
+            // is ignored. Every audio file must have finished.
+            let audio: Vec<&SlskdFile> = directory
+                .files
+                .iter()
+                .filter(|file| {
+                    is_audio_name(&file.filename) && !is_forbidden_name(&file.filename)
+                })
+                .collect();
+            if audio.is_empty() {
+                continue;
+            }
+            let all_done = audio.iter().all(|file| {
+                file.state
+                    .as_deref()
+                    .map(|state| state.to_ascii_lowercase().contains("succeeded"))
+                    .unwrap_or(false)
+            });
+            if !all_done {
+                continue;
+            }
+            completed_any = true;
+
+            // The library folder is the remote directory's last path segment
+            // ("HONNE - Love Me Not (2018)"), matching a normal album folder.
+            let folder = sanitize_folder(&last_segment(&directory.directory));
+            if folder.is_empty() {
+                continue;
+            }
+            let wanted: HashSet<String> = audio
+                .iter()
+                .map(|file| basename(&file.filename).to_ascii_lowercase())
+                .collect();
+            let mut local = Vec::new();
+            collect_files_sync(&downloads_root, &mut local);
+
+            let mut moved = 0u32;
+            for path in local {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !wanted.contains(&name.to_ascii_lowercase()) {
+                    continue;
                 }
-            }
-        }
-    }
-
-    let downloads_root = state.config.data_dir.join("soulseek");
-    let mut keep = Vec::new();
-    let mut moved_any = false;
-
-    for batch in batches {
-        let status = |file: &(String, String, u64)| {
-            states
-                .get(&(file.0.clone(), file.1.clone()))
-                .cloned()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        };
-        let all_succeeded = batch.files.iter().all(|file| {
-            let state = status(file);
-            state == "succeeded" || state == "completed"
-        });
-        let any_failed = batch.files.iter().any(|file| {
-            matches!(
-                status(file).as_str(),
-                "errored" | "cancelled" | "timedout" | "rejected" | "aborted"
-            )
-        });
-        let stale = batch.created_at.elapsed() > Duration::from_secs(24 * 3600);
-
-        if !all_succeeded {
-            if any_failed || stale {
-                warn!("soulseek: dropping failed or stale batch {}", batch.folder);
-            } else {
-                keep.push(batch);
-            }
-            continue;
-        }
-
-        let wanted: HashSet<String> = batch
-            .files
-            .iter()
-            .map(|(_, filename, _)| basename(filename).to_ascii_lowercase())
-            .collect();
-        let mut local = Vec::new();
-        collect_files_sync(&downloads_root, &mut local);
-
-        let mut moved = 0u32;
-        for path in local {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !wanted.contains(&name.to_ascii_lowercase()) {
-                continue;
-            }
-            if !validate_staged(&path, &state.config.quarantine_dir).await {
-                continue;
-            }
-            let destination = import_dir.join(&batch.folder).join(&name);
-            if let Some(parent) = destination.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let filed = match tokio::fs::rename(&path, &destination).await {
-                Ok(()) => true,
-                Err(_) => {
-                    tokio::fs::copy(&path, &destination).await.is_ok() && {
-                        let _ = tokio::fs::remove_file(&path).await;
-                        true
+                if !validate_staged(&path, &state.config.quarantine_dir).await {
+                    continue;
+                }
+                let destination = import_dir.join(&folder).join(&name);
+                if let Some(parent) = destination.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                let filed = match tokio::fs::rename(&path, &destination).await {
+                    Ok(()) => true,
+                    Err(_) => {
+                        tokio::fs::copy(&path, &destination).await.is_ok() && {
+                            let _ = tokio::fs::remove_file(&path).await;
+                            true
+                        }
                     }
+                };
+                if filed {
+                    moved += 1;
                 }
-            };
-            if filed {
-                moved += 1;
             }
-        }
 
-        if moved > 0 {
-            moved_any = true;
-            info!(
-                "soulseek: imported {moved} file(s) into {}",
-                batch.folder
-            );
-        } else if !stale {
-            keep.push(batch);
+            if moved > 0 {
+                moved_any = true;
+                info!("soulseek: imported {moved} file(s) into {folder}");
+            }
         }
     }
 
-    *state.soulseek_batches.write().await = keep;
+    // Clear the finished transfers so the same files are not considered again.
+    if completed_any {
+        let _ = client
+            .delete(format!("{base}/api/v0/transfers/downloads/all/completed"))
+            .send()
+            .await;
+    }
+
     Ok(moved_any)
+}
+
+/// The last path segment of a remote directory, either slash style.
+fn last_segment(directory: &str) -> String {
+    directory
+        .replace('\\', "/")
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(directory)
+        .to_string()
 }
 
 #[cfg(test)]
