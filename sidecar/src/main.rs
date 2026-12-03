@@ -2096,6 +2096,24 @@ async fn submit_request(
             AcquireOutcome::Acquired => "acquired",
             AcquireOutcome::NotFound => "notfound",
         };
+        // An administrator's own miss is still a gap the dashboard should show,
+        // even though it needs no approval.
+        if matches!(outcome, AcquireOutcome::NotFound) {
+            let request = AcquireRequest {
+                id: new_request_id(),
+                artist,
+                title,
+                year: body.year,
+                mbid: body.mbid,
+                user: body.user.clone(),
+                status: status.to_string(),
+                created_at: now_ms(),
+                decided_by: body.user,
+            };
+            let mut requests = state.requests.write().await;
+            requests.insert(0, request);
+            save_requests(&state, &requests).await;
+        }
         return Ok(Json(serde_json::json!({ "status": status })));
     }
 
