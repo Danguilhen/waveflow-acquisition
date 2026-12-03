@@ -1454,6 +1454,8 @@ struct SlskdFile {
     size: u64,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default, rename = "isLocked")]
+    is_locked: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1519,7 +1521,9 @@ async fn soulseek_search(
     let id = created.id;
     let get_url = format!("{base}/api/v0/searches/{id}?includeResponses=true");
     let mut responses = Vec::new();
-    for _ in 0..10 {
+    // Soulseek searches run ~20-25s and finish as "Completed" or, when some
+    // peers are slow, "Completed, TimedOut" — either is done collecting.
+    for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let current: SlskdSearch = match client.get(&get_url).send().await {
             Ok(response) => match response.error_for_status() {
@@ -1535,7 +1539,7 @@ async fn soulseek_search(
         if current
             .state
             .as_deref()
-            .map(|state| state.eq_ignore_ascii_case("Completed"))
+            .map(|state| state.to_ascii_lowercase().starts_with("completed"))
             .unwrap_or(false)
         {
             break;
@@ -1584,11 +1588,19 @@ fn pick_soulseek(
             {
                 continue;
             }
+            // A locked file cannot be fetched; a directory holding one is not a
+            // complete album.
+            if files.iter().any(|f| f.is_locked) {
+                continue;
+            }
             if files.iter().any(|f| !audio_file_size_ok(f.size)) {
                 continue;
             }
             if let Some(expected) = expected_tracks.filter(|expected| *expected > 0) {
-                if (expected as i64 - files.len() as i64).abs() > 1 {
+                // A few tracks either way is a standard vs deluxe edition of
+                // the same album, not a different one; a large gap is a miss.
+                let tolerance = (expected / 5).max(1) as i64;
+                if (expected as i64 - files.len() as i64).abs() > tolerance {
                     continue;
                 }
             }
@@ -1624,8 +1636,7 @@ fn pick_soulseek(
             let track_penalty = expected_tracks
                 .map(|expected| (expected as i64 - files.len() as i64).abs())
                 .unwrap_or(0);
-            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;
-            let pick = SoulseekPick {
+            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;            let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
                 files: files.iter().map(|f| (f.filename.clone(), f.size)).collect(),
