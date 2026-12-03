@@ -3,7 +3,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Json},
+    response::{IntoResponse, Json},
     routing::{get, post},
     Router,
 };
@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-/// The listen address for the sidecar's HTTP API and ask UI.
+/// The listen address for the sidecar's HTTP API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
     /// Address to bind the HTTP server to.
@@ -142,8 +142,6 @@ struct CoverParams {
 }
 
 /// The ask UI: a single-page search and acquire interface.
-const ASK_UI: &str = include_str!("ask_ui.html");
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::registry()
@@ -196,11 +194,11 @@ async fn main() -> Result<()> {
     }
 
     let app = Router::new()
-        .route("/", get(ask_ui))
         .route("/search", get(search))
         .route("/release", get(release))
         .route("/cover", get(cover))
         .route("/request", post(submit_request))
+        .route("/requests", get(my_requests))
         .route("/admin/stats", get(admin_stats))
         .route("/admin/requests", get(admin_requests))
         .route("/admin/requests/:id/approve", post(approve_request))
@@ -263,10 +261,6 @@ struct Cli {
 }
 
 /// GET / — the local ask UI.
-async fn ask_ui() -> Html<&'static str> {
-    Html(ASK_UI)
-}
-
 /// GET /search?q= — resolve a query to MusicBrainz release groups.
 async fn search(
     State(state): State<Arc<AppState>>,
@@ -2096,20 +2090,25 @@ async fn submit_request(
             AcquireOutcome::Acquired => "acquired",
             AcquireOutcome::NotFound => "notfound",
         };
-        // An administrator's own miss is still a gap the dashboard should show,
-        // even though it needs no approval.
-        if matches!(outcome, AcquireOutcome::NotFound) {
-            let request = AcquireRequest {
-                id: new_request_id(),
-                artist,
-                title,
-                year: body.year,
-                mbid: body.mbid,
-                user: body.user.clone(),
-                status: status.to_string(),
-                created_at: now_ms(),
-                decided_by: body.user,
-            };
+        // Keep the request either way: an administrator's own success should
+        // still read as requested after a reload, and a miss is a gap the
+        // dashboard should show even though it needed no approval.
+        let stored = match outcome {
+            AcquireOutcome::Acquired => "approved",
+            AcquireOutcome::NotFound => "notfound",
+        };
+        let request = AcquireRequest {
+            id: new_request_id(),
+            artist,
+            title,
+            year: body.year,
+            mbid: body.mbid,
+            user: body.user.clone(),
+            status: stored.to_string(),
+            created_at: now_ms(),
+            decided_by: body.user,
+        };
+        {
             let mut requests = state.requests.write().await;
             requests.insert(0, request);
             save_requests(&state, &requests).await;
@@ -2153,6 +2152,48 @@ async fn admin_stats(
     require_admin(&state, &headers).await?;
     let history = state.stats.read().await.clone();
     Ok(Json(serde_json::json!({ "history": history })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyRequestsParams {
+    #[serde(default)]
+    user: Option<String>,
+}
+
+/// GET /requests?user= — the signed-in listener's own requests, so a card can
+/// keep saying "awaiting approval" or "approved" after a reload. Any valid
+/// session may ask; only the matching rows are returned. Only decisions and
+/// statuses are exposed, never another account's library or credentials.
+async fn my_requests(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<MyRequestsParams>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let identity = identify(&state, &headers).await?;
+    let requests = state.requests.read().await;
+    let user = params
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty());
+    let list: Vec<AcquireRequest> = match user {
+        Some(user) => requests
+            .iter()
+            .filter(|request| {
+                request
+                    .user
+                    .as_deref()
+                    .map(|name| name.eq_ignore_ascii_case(user))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect(),
+        // An administrator without a name sees the whole queue, as on the
+        // dashboard; anyone else sees nothing rather than everything.
+        None if identity.admin => requests.clone(),
+        None => Vec::new(),
+    };
+    Ok(Json(serde_json::json!({ "requests": list })))
 }
 
 /// GET /admin/requests — the approval queue, decisions, and gaps (notfound).
