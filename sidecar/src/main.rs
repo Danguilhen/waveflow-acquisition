@@ -674,6 +674,12 @@ async fn acquire(
         if let Some(pick) =
             find_soulseek_release(&client, &base, &artist, &title, expected_tracks).await
         {
+            info!(
+                "soulseek: chose {} audio file(s) from {} for {}",
+                pick.files.len(),
+                pick.username,
+                pick.folder
+            );
             if enqueue_soulseek(&client, &base, &pick).await {
                 let files = pick
                     .files
@@ -1581,33 +1587,42 @@ fn pick_soulseek(
             if files.is_empty() {
                 continue;
             }
-            // Safety gates: every file audio, nothing forbidden, sane sizes.
-            if files
-                .iter()
-                .any(|f| !is_audio_name(&f.filename) || is_forbidden_name(&f.filename))
-            {
+            // Only audio is ever fetched. Metadata a peer bundles alongside
+            // (.log, .cue, .nfo, .jpg, .m3u, .sfv) is simply not enqueued; a
+            // genuine hazard (executable, script, archive, keygen) rejects the
+            // whole directory. Locked audio means an incomplete album.
+            let mut audio: Vec<&SlskdFile> = Vec::new();
+            let mut unsafe_dir = false;
+            for file in &files {
+                if is_forbidden_name(&file.filename) {
+                    unsafe_dir = true;
+                    break;
+                }
+                if !is_audio_name(&file.filename) {
+                    continue;
+                }
+                if file.is_locked || !audio_file_size_ok(file.size) {
+                    unsafe_dir = true;
+                    break;
+                }
+                audio.push(file);
+            }
+            if unsafe_dir || audio.is_empty() {
                 continue;
             }
-            // A locked file cannot be fetched; a directory holding one is not a
-            // complete album.
-            if files.iter().any(|f| f.is_locked) {
-                continue;
-            }
-            if files.iter().any(|f| !audio_file_size_ok(f.size)) {
-                continue;
-            }
+            // An album's track count within a generous band: a standard vs
+            // deluxe edition is fine, a single stray track or a box set is not.
             if let Some(expected) = expected_tracks.filter(|expected| *expected > 0) {
-                // A few tracks either way is a standard vs deluxe edition of
-                // the same album, not a different one; a large gap is a miss.
-                let tolerance = (expected / 5).max(1) as i64;
-                if (expected as i64 - files.len() as i64).abs() > tolerance {
+                let floor = (expected * 3 / 5).max(3);
+                let ceiling = expected * 2 + 5;
+                if audio.len() < floor || audio.len() > ceiling {
                     continue;
                 }
             }
             let haystack = format!(
                 "{} {}",
                 normalize(&dir),
-                files
+                audio
                     .iter()
                     .map(|f| normalize(&f.filename))
                     .collect::<Vec<_>>()
@@ -1623,7 +1638,7 @@ fn pick_soulseek(
             if !title_tokens.is_empty() && hits < needed.max(1) {
                 continue;
             }
-            let quality = files
+            let quality = audio
                 .iter()
                 .map(|f| extension_of(&f.filename))
                 .map(|ext| match ext.as_str() {
@@ -1634,12 +1649,13 @@ fn pick_soulseek(
                 .max()
                 .unwrap_or(0);
             let track_penalty = expected_tracks
-                .map(|expected| (expected as i64 - files.len() as i64).abs())
+                .map(|expected| (expected as i64 - audio.len() as i64).abs())
                 .unwrap_or(0);
-            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;            let pick = SoulseekPick {
+            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;
+            let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
-                files: files.iter().map(|f| (f.filename.clone(), f.size)).collect(),
+                files: audio.iter().map(|f| (f.filename.clone(), f.size)).collect(),
             };
             if best
                 .as_ref()
