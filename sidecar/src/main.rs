@@ -690,6 +690,8 @@ struct RqbitStats {
 /// The subset of `/torrents/{id}` (TorrentDetails) the importer moves.
 #[derive(Debug, Deserialize)]
 struct RqbitDetails {
+    /// The torrent's own name — the album folder it was downloaded into.
+    name: Option<String>,
     output_folder: String,
     files: Vec<RqbitFile>,
 }
@@ -789,6 +791,12 @@ async fn import_once(
             .send()
             .await;
 
+        // The importer files a torrent under the folder it was downloaded into
+        // (usually the album name), by keeping its path relative to the
+        // downloads root. Using rqbit's `output_folder` as the base would drop
+        // that folder — it already contains it — and scatter every album's
+        // `01 - …` flat into the library.
+        let downloads_root = state.config.data_dir.join("downloads");
         let mut moved = 0u32;
         for file in &details.files {
             if !file.included {
@@ -802,7 +810,16 @@ async fn import_once(
             if !source.exists() {
                 continue;
             }
-            let destination = import_dir.join(&relative);
+            let destination = match source.strip_prefix(&downloads_root) {
+                Ok(under_downloads) => import_dir.join(under_downloads),
+                Err(_) => {
+                    let folder = details
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| torrent.info_hash.clone());
+                    import_dir.join(folder).join(&relative)
+                }
+            };
             if let Some(parent) = destination.parent() {
                 if let Err(error) = tokio::fs::create_dir_all(parent).await {
                     warn!("import: mkdir {} failed: {error}", parent.display());
