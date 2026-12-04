@@ -762,8 +762,12 @@ async fn try_acquire(
     );
     if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
-            add_torrent(state, magnet).await?;
-            return Ok(AcquireOutcome::Acquired);
+            match add_torrent(state, magnet).await {
+                Ok(()) => return Ok(AcquireOutcome::Acquired),
+                Err(status) => warn!(
+                    "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
+                ),
+            }
         }
     }
 
@@ -821,16 +825,58 @@ async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<us
 }
 
 /// Hand a magnet to rqbit. rqbit reads it as the request body, not JSON.
+/// The 40-hex infohash of a magnet link.
+fn infohash_from_magnet(magnet: &str) -> Option<String> {
+    let marker = "urn:btih:";
+    let start = magnet.find(marker)? + marker.len();
+    let hash: String = magnet[start..].chars().take(40).collect();
+    if hash.len() == 40 && hash.chars().all(|character| character.is_ascii_hexdigit()) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Add a torrent by fetching its `.torrent` file, not by handing rqbit the
+/// magnet. rqbit's magnet add waits for metadata, and with DHT off and the
+/// public trackers unreachable through the tunnel that wait never ends. The
+/// `.torrent` file already carries the metadata, so rqbit accepts it at once.
 async fn add_torrent(
     state: &AppState,
     magnet: String,
 ) -> Result<(), StatusCode> {
-    let client = reqwest::Client::new();
-    let url = format!("{}/torrents", state.config.rqbit_url);
+    let hash = infohash_from_magnet(&magnet).ok_or(StatusCode::BAD_REQUEST)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let url = format!("https://itorrents.org/torrent/{hash}.torrent");
+    let response = client
+        .get(&url)
+        .header("user-agent", "WaveFlow-Acquisition/0.1.0")
+        .send()
+        .await
+        .map_err(|error| {
+            warn!("torrent file fetch failed for {hash}: {error}");
+            StatusCode::BAD_GATEWAY
+        })?;
+    if !response.status().is_success() {
+        warn!("torrent file fetch for {hash} returned {}", response.status());
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let bytes = response.bytes().await.map_err(|error| {
+        warn!("torrent file read failed for {hash}: {error}");
+        StatusCode::BAD_GATEWAY
+    })?;
+    if bytes.len() < 100 || bytes.len() > 16 * 1024 * 1024 || !bytes.starts_with(b"d") {
+        warn!("torrent file for {hash} is not a torrent ({} bytes)", bytes.len());
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
     let res = client
-        .post(&url)
-        .header("content-type", "text/plain")
-        .body(magnet)
+        .post(format!("{}/torrents", state.config.rqbit_url))
+        .header("content-type", "application/x-bittorrent")
+        .body(bytes)
         .send()
         .await
         .map_err(|err| {
@@ -923,6 +969,17 @@ fn pick_best_release<'a>(
         score += 20_000;
         if !title_tokens.is_empty() {
             score += (hits as i64) * 4_000 / title_tokens.len() as i64;
+        }
+        // A lossless torrent at comparable seeds is the better grab. The
+        // bonus is small enough that a healthy MP3 still wins a tie on
+        // availability, but the FLAC beats another one-seed MP3.
+        let lossless = [
+            "flac", "lossless", "alac", "wav", "24bit", "24 44", "hi res", "hires",
+        ]
+        .iter()
+        .any(|tag| haystack.contains(tag));
+        if lossless {
+            score += 5_000;
         }
         if score > best_score {
             best_score = score;
@@ -3359,6 +3416,27 @@ mod tests {
         assert!(is_forbidden_name("Album FLAC keygen"));
         assert!(is_forbidden_name("bonus.scr"));
         assert!(!is_forbidden_name("01 - Archangel.flac"));
+    }
+
+    #[test]
+    fn reads_the_infohash_from_a_magnet() {
+        assert_eq!(
+            infohash_from_magnet(
+                "magnet:?xt=urn:btih:5E8CD4EBDC950A1EC9992308666029325E9532B8&dn=x"
+            ),
+            Some("5E8CD4EBDC950A1EC9992308666029325E9532B8".to_string())
+        );
+        assert_eq!(infohash_from_magnet("magnet:?dn=no-hash"), None);
+    }
+
+    #[test]
+    fn prefers_a_lossless_torrent_at_comparable_seeds() {
+        let rows = vec![
+            row("James Morrison - Undiscovered (2006) mp3", 5),
+            row("James Morrison - Undiscovered (2006) Flac", 1),
+        ];
+        let best = pick_best_release(&rows, "James Morrison", "Undiscovered").unwrap();
+        assert!(best.title.to_lowercase().contains("flac"));
     }
 
     #[test]
