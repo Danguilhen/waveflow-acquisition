@@ -618,10 +618,12 @@ async fn fetch_release_detail(
     client: &reqwest::Client,
     mbid: &str,
 ) -> Result<ReleaseDetail> {
+    info!("acquire: musicbrainz release-group {mbid}");
     let url = format!(
         "https://musicbrainz.org/ws/2/release-group/{mbid}?inc=releases+artist-credits&fmt=json"
     );
     let group: MbReleaseGroupDetail = musicbrainz_get(client, &url).await?;
+    info!("acquire: musicbrainz release-group {mbid} answered");
 
     // Prefer an official edition; otherwise the first the provider lists.
     let chosen = group
@@ -643,9 +645,11 @@ async fn fetch_release_detail(
             "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artist-credits&fmt=json",
             edition.id
         );
+        info!("acquire: musicbrainz recordings for {}", edition.id);
         if let Ok(recordings) =
             musicbrainz_get::<MbReleaseRecordings>(client, &recordings_url).await
         {
+            info!("acquire: musicbrainz recordings for {} answered", edition.id);
             let mut counter = 1i64;
             for medium in recordings.media {
                 for track in medium.tracks {
@@ -746,9 +750,17 @@ async fn try_acquire(
     title: &str,
     mbid: Option<&str>,
 ) -> Result<AcquireOutcome, StatusCode> {
+    info!("acquire: {artist} - {title}: resolving track count");
     let expected_tracks = expected_track_count(state, mbid).await;
+    info!("acquire: {artist} - {title}: expected tracks {expected_tracks:?}");
 
-    if let Some(chosen) = find_release(artist, title).await {
+    info!("acquire: {artist} - {title}: searching torrents");
+    let torrent = find_release(artist, title).await;
+    info!(
+        "acquire: {artist} - {title}: torrent result {:?}",
+        torrent.as_ref().map(|row| row.title.clone())
+    );
+    if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
             add_torrent(state, magnet).await?;
             return Ok(AcquireOutcome::Acquired);
@@ -756,6 +768,7 @@ async fn try_acquire(
     }
 
     if let Some(base) = state.config.soulseek_url.clone() {
+        info!("acquire: {artist} - {title}: searching soulseek");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -774,6 +787,7 @@ async fn try_acquire(
                 return Ok(AcquireOutcome::Acquired);
             }
         }
+        info!("acquire: {artist} - {title}: soulseek found nothing");
     }
 
     Ok(AcquireOutcome::NotFound)
@@ -783,11 +797,14 @@ async fn try_acquire(
 async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<usize> {
     let mbid = mbid.filter(|mbid| is_valid_mbid(mbid))?;
     if let Some(cached) = state.releases.read().await.get(mbid) {
+        info!("acquire: track count for {mbid} from cache");
         return Some(cached.tracks.len()).filter(|count| *count > 0);
     }
+    info!("acquire: fetching track count for {mbid}");
     let client = musicbrainz_client().ok()?;
     match fetch_release_detail(&client, mbid).await {
         Ok(detail) => {
+            info!("acquire: track count for {mbid}: {}", detail.tracks.len());
             let count = detail.tracks.len();
             state
                 .releases
@@ -796,7 +813,10 @@ async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<us
                 .insert(mbid.to_string(), detail);
             Some(count).filter(|count| *count > 0)
         }
-        Err(_) => None,
+        Err(error) => {
+            warn!("acquire: track count for {mbid} failed: {error}");
+            None
+        }
     }
 }
 
@@ -851,8 +871,10 @@ async fn find_release(artist: &str, title: &str) -> Option<TorrentResult> {
         if query.trim().is_empty() {
             continue;
         }
+        info!("acquire: indexer query {query:?}");
         match search_indexers(&query).await {
             Ok(found) => {
+                info!("acquire: indexer query {query:?}: {} row(s)", found.len());
                 for row in found {
                     if let Some(magnet) = &row.magnet {
                         if seen.insert(magnet.clone()) {
