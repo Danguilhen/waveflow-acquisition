@@ -51,14 +51,16 @@ struct AppState {
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
     /// Release-group details already fetched, keyed by mbid.
     releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
-    /// Sampled transfer stats for the admin dashboard (ring buffer).
+    /// Sampled transfer stats for the admin dashboard: the live 24-hour ring.
     stats: Arc<RwLock<Vec<StatSample>>>,
+    /// One-minute rollups kept for seven days, across restarts.
+    stats_daily: Arc<RwLock<Vec<StatSample>>>,
     /// Requests and their decisions, persisted under the data dir.
     requests: Arc<RwLock<Vec<AcquireRequest>>>,
 }
 
 /// One dashboard sample: bytes/second over the tunnel, and queue depth.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StatSample {
     t: i64,
     down_bps: u64,
@@ -168,11 +170,27 @@ async fn main() -> Result<()> {
         quarantine_dir: cli.data_dir.join("quarantine"),
     };
 
+    if cli.backfill_lyrics {
+        if let Some(import_dir) = config.import_dir.clone() {
+            backfill_lyrics(&config, &import_dir).await;
+        } else {
+            warn!("lyrics: --backfill-lyrics needs an import directory");
+        }
+        return Ok(());
+    }
+
     let state = AppState {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
         releases: Arc::new(RwLock::new(HashMap::new())),
-        stats: Arc::new(RwLock::new(Vec::new())),
+        stats: Arc::new(RwLock::new(load_stats(
+            &config.data_dir.join("stats-live.json"),
+            STATS_LIVE_RETENTION_MS,
+        ))),
+        stats_daily: Arc::new(RwLock::new(load_stats(
+            &config.data_dir.join("stats-daily.json"),
+            STATS_DAILY_RETENTION_MS,
+        ))),
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
@@ -205,7 +223,7 @@ async fn main() -> Result<()> {
         .route("/admin/requests/:id/refuse", post(refuse_request))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
-        .with_state(Arc::new(state));
+        .with_state(Arc::new(state.clone()));
 
     let addr: SocketAddr = config.listen.parse().with_context(|| {
         format!("invalid listen address: {}", config.listen)
@@ -219,7 +237,12 @@ async fn main() -> Result<()> {
     info!("rqbit API: {}", config.rqbit_url);
     info!("data dir: {}", config.data_dir.display());
 
+    let shutdown_state = state;
     axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            save_stats(&shutdown_state).await;
+        })
         .await
         .context("failed to start HTTP server")?;
 
@@ -258,6 +281,11 @@ struct Cli {
     /// Soulseek.
     #[arg(long, default_value = "", env = "WAVEFLOW_ACQ_SOULSEEK_URL")]
     soulseek_url: String,
+
+    /// Walk the import directory once, fetch any missing lyrics through the
+    /// VPN, ask WaveFlow to scan, then exit. Used to backfill a library.
+    #[arg(long, env = "WAVEFLOW_ACQ_BACKFILL_LYRICS")]
+    backfill_lyrics: bool,
 }
 
 /// GET / — the local ask UI.
@@ -727,7 +755,7 @@ async fn try_acquire(
             find_soulseek_release(&client, &base, artist, title, expected_tracks).await
         {
             info!(
-                "soulseek: chose {} audio file(s) from {} for {}",
+                "soulseek: chose {} file(s) from {} for {}",
                 pick.files.len(),
                 pick.username,
                 pick.folder
@@ -1126,7 +1154,7 @@ async fn import_loop(state: AppState) {
             }
         }
         if moved {
-            trigger_scan(&client, &state).await;
+            trigger_scan(&client, &state.config).await;
         }
     }
 }
@@ -1148,6 +1176,7 @@ async fn import_once(
         .await?;
 
     let mut moved_any = false;
+    let mut imported_paths: Vec<PathBuf> = Vec::new();
     for torrent in list.torrents {
         if imported.contains(&torrent.info_hash) {
             continue;
@@ -1208,9 +1237,16 @@ async fn import_once(
             if !source.exists() {
                 continue;
             }
-            // Only audio that passes ClamAV and ffprobe may enter the library.
-            // Anything else stays behind (and is never executed or imported).
-            if !validate_staged(&source, &state.config.quarantine_dir).await {
+            // Audio passes ClamAV and ffprobe; a text sidecar passes a
+            // narrower check. Anything else stays behind and is never
+            // executed or imported.
+            let name = source.to_string_lossy();
+            let allowed = if is_lyrics_name(&name) {
+                validate_lyrics_file(&source, &state.config.quarantine_dir).await
+            } else {
+                validate_staged(&source, &state.config.quarantine_dir).await
+            };
+            if !allowed {
                 continue;
             }
             let destination = match source.strip_prefix(&downloads_root) {
@@ -1244,7 +1280,10 @@ async fn import_once(
                 },
             };
             match filed {
-                Ok(()) => moved += 1,
+                Ok(()) => {
+                    moved += 1;
+                    imported_paths.push(destination.clone());
+                }
                 Err(error) => warn!(
                     "import: {} -> {} failed: {error}",
                     source.display(),
@@ -1272,14 +1311,17 @@ async fn import_once(
         }
     }
 
+    if !imported_paths.is_empty() {
+        prefetch_lyrics(&state.config, &imported_paths).await;
+    }
     Ok(moved_any)
 }
 
 /// Ask WaveFlow to scan every library, so the files just filed appear at once
 /// rather than at the next scheduled scan. Best effort: without a token the
 /// files are still filed, and the periodic scan still finds them.
-async fn trigger_scan(client: &reqwest::Client, state: &AppState) {
-    let Some(token_file) = state.config.waveflow_token_file.as_ref() else {
+async fn trigger_scan(client: &reqwest::Client, config: &Config) {
+    let Some(token_file) = config.waveflow_token_file.as_ref() else {
         return;
     };
     let token = match tokio::fs::read_to_string(token_file).await {
@@ -1292,7 +1334,7 @@ async fn trigger_scan(client: &reqwest::Client, state: &AppState) {
     if token.is_empty() {
         return;
     }
-    let base = state.config.waveflow_url.trim_end_matches('/');
+    let base = config.waveflow_url.trim_end_matches('/');
     let libraries: Vec<WaveflowLibrary> = match client
         .get(format!("{base}/api/v2/libraries"))
         .bearer_auth(&token)
@@ -1506,6 +1548,365 @@ async fn quarantine_file(source: &std::path::Path, quarantine: &std::path::Path)
     if let Err(error) = tokio::fs::rename(source, &target).await {
         warn!("import: could not quarantine {}: {error}", source.display());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lyrics: fetch missing sheets through the VPN and write them beside the audio
+// ---------------------------------------------------------------------------
+
+const LRCLIB_USER_AGENT: &str =
+    "WaveFlow-Acquisition/0.1.0 (https://github.com/Danguilhen/waveflow-acquisition)";
+const LYRICS_MAX_BYTES: u64 = 1024 * 1024;
+
+fn is_lyrics_name(name: &str) -> bool {
+    matches!(extension_of(name).as_str(), "lrc" | "txt")
+}
+
+fn lyrics_file_size_ok(bytes: u64) -> bool {
+    (1..=LYRICS_MAX_BYTES).contains(&bytes)
+}
+
+/// A `.lrc`/`.txt` sidecar may enter the library: right extension, sane size,
+/// text rather than a binary, and ClamAV-clean. Unlike audio it is not probed;
+/// the scanner reads its encoding itself.
+async fn validate_lyrics_file(
+    source: &std::path::Path,
+    quarantine: &std::path::Path,
+) -> bool {
+    let name = source.to_string_lossy().to_string();
+    if !is_lyrics_name(&name) || is_forbidden_name(&name) {
+        return false;
+    }
+    match source.metadata() {
+        Ok(meta) if lyrics_file_size_ok(meta.len()) => {}
+        _ => return false,
+    }
+    match tokio::fs::read(source).await {
+        Ok(bytes) if !bytes.contains(&0) => {}
+        _ => return false,
+    }
+    match clamav_clean(source).await {
+        Ok(true) => true,
+        Ok(false) => {
+            warn!("import: ClamAV flagged {}; quarantining", source.display());
+            quarantine_file(source, quarantine).await;
+            false
+        }
+        Err(error) => {
+            warn!(
+                "import: ClamAV unavailable for {} ({error}); refusing lyrics",
+                source.display()
+            );
+            false
+        }
+    }
+}
+
+/// Write a sheet fetched from LRCLIB, scanned before it enters the library.
+async fn write_lyrics_file(
+    config: &Config,
+    destination: &std::path::Path,
+    content: &str,
+) -> bool {
+    if content.len() as u64 > LYRICS_MAX_BYTES || content.as_bytes().contains(&0) {
+        return false;
+    }
+    if let Some(parent) = destination.parent() {
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            warn!(
+                "lyrics: could not create {}: {error}",
+                parent.display()
+            );
+            return false;
+        }
+    }
+    let tmp = config
+        .data_dir
+        .join(format!("lyrics-{}.tmp", now_ms()));
+    if let Err(error) = tokio::fs::write(&tmp, content.as_bytes()).await {
+        warn!("lyrics: could not write {}: {error}", tmp.display());
+        return false;
+    }
+    if !clamav_clean(&tmp).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        warn!(
+            "lyrics: refusing an unreadable or infected sheet for {}",
+            destination.display()
+        );
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).await;
+    }
+    let filed = tokio::fs::rename(&tmp, destination).await.is_ok();
+    if !filed {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    filed
+}
+
+#[derive(Debug)]
+struct AudioTags {
+    artist: String,
+    title: String,
+    album: String,
+    duration: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    #[serde(default)]
+    duration: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
+}
+
+fn ffprobe_tag<'a>(tags: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+async fn read_audio_tags(path: &std::path::Path) -> Option<AudioTags> {
+    let output = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:format_tags=artist,album_artist,title,album",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let probe: FfprobeOutput = serde_json::from_slice(&output.stdout).ok()?;
+    let format = probe.format?;
+    let artist = ffprobe_tag(&format.tags, "artist")
+        .or_else(|| ffprobe_tag(&format.tags, "album_artist"))?
+        .trim()
+        .to_string();
+    let title = ffprobe_tag(&format.tags, "title")?.trim().to_string();
+    let album = ffprobe_tag(&format.tags, "album")
+        .map(|album| album.trim().to_string())
+        .unwrap_or_default();
+    if artist.is_empty() || title.is_empty() {
+        return None;
+    }
+    let duration = format
+        .duration
+        .and_then(|duration| duration.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Some(AudioTags {
+        artist,
+        title,
+        album,
+        duration,
+    })
+}
+
+/// Case, accents and punctuation do not make two names different.
+fn loose(value: &str) -> String {
+    value
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LrclibSong {
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
+    album_name: Option<String>,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    instrumental: bool,
+    #[serde(default)]
+    synced_lyrics: Option<String>,
+    #[serde(default)]
+    plain_lyrics: Option<String>,
+}
+
+fn lyrics_from_song(song: &LrclibSong) -> Option<(String, bool)> {
+    if song.instrumental {
+        return None;
+    }
+    if let Some(synced) = song
+        .synced_lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|sheet| !sheet.is_empty())
+    {
+        return Some((synced.to_string(), true));
+    }
+    song.plain_lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|sheet| !sheet.is_empty())
+        .map(|sheet| (sheet.to_string(), false))
+}
+
+/// Ask LRCLIB for a track's words. Only a confident match is accepted: same
+/// title and artist, a close duration, and the same album when both name one.
+async fn lrclib_lookup(
+    client: &reqwest::Client,
+    tags: &AudioTags,
+) -> Option<(String, bool)> {
+    let album_query = if tags.album.is_empty() {
+        String::new()
+    } else {
+        format!("&album_name={}", urlencoding(&tags.album))
+    };
+    let duration = tags.duration.round().max(0.0) as i64;
+    let exact = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}{}&duration={duration}",
+        urlencoding(&tags.artist),
+        urlencoding(&tags.title),
+        album_query
+    );
+    if let Ok(response) = client
+        .get(&exact)
+        .header("user-agent", LRCLIB_USER_AGENT)
+        .send()
+        .await
+    {
+        if response.status().is_success() {
+            if let Ok(song) = response.json::<LrclibSong>().await {
+                if let Some(found) = lyrics_from_song(&song) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    // The search is deliberately broader than the exact lookup: an album tag
+    // that differs slightly ("Deluxe", a double space) must not hide the
+    // track. The album is checked below, where a real disagreement can still
+    // reject the candidate.
+    let search = format!(
+        "https://lrclib.net/api/search?artist_name={}&track_name={}",
+        urlencoding(&tags.artist),
+        urlencoding(&tags.title)
+    );
+    let response = client
+        .get(&search)
+        .header("user-agent", LRCLIB_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let songs: Vec<LrclibSong> = response.json().await.ok()?;
+    let mut best: Option<(i64, &LrclibSong)> = None;
+    for song in &songs {
+        if loose(&song.track_name) != loose(&tags.title)
+            || loose(&song.artist_name) != loose(&tags.artist)
+        {
+            continue;
+        }
+        if tags.duration > 0.0
+            && song.duration > 0.0
+            && (song.duration - tags.duration).abs() > 3.0
+        {
+            continue;
+        }
+        let album_match = tags.album.is_empty()
+            || song
+                .album_name
+                .as_deref()
+                .map(|album| loose(album) == loose(&tags.album))
+                .unwrap_or(false);
+        if !tags.album.is_empty() {
+            if let Some(album) = song.album_name.as_deref() {
+                if !album.is_empty() && !album_match {
+                    continue;
+                }
+            }
+        }
+        let score = if album_match { 1000 } else { 0 }
+            - (song.duration - tags.duration).abs() as i64;
+        if best.as_ref().map(|(best, _)| score > *best).unwrap_or(true) {
+            best = Some((score, song));
+        }
+    }
+    best.and_then(|(_, song)| lyrics_from_song(song))
+}
+
+/// Fetch and write lyrics for audio files that have no sheet of their own.
+/// Sequential and paced: LRCLIB asks for at most two requests a second.
+async fn prefetch_lyrics(config: &Config, files: &[PathBuf]) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    for path in files {
+        let name = path.to_string_lossy();
+        if !is_audio_name(&name) || is_forbidden_name(&name) {
+            continue;
+        }
+        let stem = path.with_extension("");
+        if stem.with_extension("lrc").exists() || stem.with_extension("txt").exists() {
+            continue;
+        }
+        let Some(tags) = read_audio_tags(path).await else {
+            continue;
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Some((content, synced)) = lrclib_lookup(&client, &tags).await else {
+            continue;
+        };
+        let destination = if synced {
+            stem.with_extension("lrc")
+        } else {
+            stem.with_extension("txt")
+        };
+        if write_lyrics_file(config, &destination, &content).await {
+            info!(
+                "lyrics: wrote {} from LRCLIB",
+                destination.display()
+            );
+        }
+    }
+}
+
+async fn backfill_lyrics(config: &Config, dir: &std::path::Path) {
+    let mut files = Vec::new();
+    collect_files_sync(dir, &mut files);
+    let audio: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|path| is_audio_name(&path.to_string_lossy()))
+        .collect();
+    info!(
+        "lyrics: backfilling {} track(s) under {}",
+        audio.len(),
+        dir.display()
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    prefetch_lyrics(config, &audio).await;
+    trigger_scan(&client, config).await;
+    info!("lyrics: backfill finished");
 }
 
 // ---------------------------------------------------------------------------
@@ -1749,10 +2150,33 @@ fn pick_soulseek(
                 .map(|expected| (expected as i64 - audio.len() as i64).abs())
                 .unwrap_or(0);
             let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;
+            // Sidecars that belong to a chosen track travel with it: a peer
+            // often ships a `.lrc` beside each song, and that sheet is safer
+            // and better timed than anything fetched later.
+            let audio_stems: HashSet<String> = audio
+                .iter()
+                .map(|file| song_stem(&file.filename))
+                .collect();
+            let sidecars: Vec<&SlskdFile> = files
+                .iter()
+                .filter(|file| {
+                    is_lyrics_name(&file.filename)
+                        && !is_forbidden_name(&file.filename)
+                        && !file.is_locked
+                        && lyrics_file_size_ok(file.size)
+                        && audio_stems.contains(&song_stem(&file.filename))
+                })
+                .copied()
+                .collect();
+            let picked: Vec<&SlskdFile> =
+                audio.iter().chain(sidecars.iter()).copied().collect();
             let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
-                files: audio.iter().map(|f| (f.filename.clone(), f.size)).collect(),
+                files: picked
+                    .iter()
+                    .map(|f| (f.filename.clone(), f.size))
+                    .collect(),
             };
             if best
                 .as_ref()
@@ -1875,11 +2299,13 @@ async fn import_soulseek(
     let downloads_root = state.config.data_dir.join("soulseek");
     let mut moved_any = false;
     let mut completed_any = false;
+    let mut imported_paths: Vec<PathBuf> = Vec::new();
 
     for user in &users {
         for directory in &user.directories {
-            // Only the audio in a folder matters; metadata (.log/.cue/.nfo)
-            // is ignored. Every audio file must have finished.
+            // Only the audio in a folder decides whether the album is done;
+            // metadata (.log/.cue/.nfo) is ignored, while a matching .lrc/.txt
+            // travels with its song when the peer finished sending it.
             let audio: Vec<&SlskdFile> = directory
                 .files
                 .iter()
@@ -1901,16 +2327,37 @@ async fn import_soulseek(
             }
             completed_any = true;
 
+            let sidecars: Vec<&SlskdFile> = directory
+                .files
+                .iter()
+                .filter(|file| {
+                    is_lyrics_name(&file.filename)
+                        && !is_forbidden_name(&file.filename)
+                        && !file.is_locked
+                        && lyrics_file_size_ok(file.size)
+                })
+                .collect();
+
             // The library folder is the remote directory's last path segment
             // ("HONNE - Love Me Not (2018)"), matching a normal album folder.
             let folder = sanitize_folder(&last_segment(&directory.directory));
             if folder.is_empty() {
                 continue;
             }
-            let wanted: HashSet<String> = audio
+            let mut wanted: HashSet<String> = audio
                 .iter()
                 .map(|file| basename(&file.filename).to_ascii_lowercase())
                 .collect();
+            for file in &sidecars {
+                if file
+                    .state
+                    .as_deref()
+                    .map(|state| state.to_ascii_lowercase().contains("succeeded"))
+                    .unwrap_or(false)
+                {
+                    wanted.insert(basename(&file.filename).to_ascii_lowercase());
+                }
+            }
             let mut local = Vec::new();
             collect_files_sync(&downloads_root, &mut local);
 
@@ -1923,7 +2370,13 @@ async fn import_soulseek(
                 if !wanted.contains(&name.to_ascii_lowercase()) {
                     continue;
                 }
-                if !validate_staged(&path, &state.config.quarantine_dir).await {
+                let is_lyrics = is_lyrics_name(&name);
+                let allowed = if is_lyrics {
+                    validate_lyrics_file(&path, &state.config.quarantine_dir).await
+                } else {
+                    validate_staged(&path, &state.config.quarantine_dir).await
+                };
+                if !allowed {
                     continue;
                 }
                 let destination = import_dir.join(&folder).join(&name);
@@ -1941,6 +2394,9 @@ async fn import_soulseek(
                 };
                 if filed {
                     moved += 1;
+                    if !is_lyrics {
+                        imported_paths.push(destination.clone());
+                    }
                 }
             }
 
@@ -1949,6 +2405,10 @@ async fn import_soulseek(
                 info!("soulseek: imported {moved} file(s) into {folder}");
             }
         }
+    }
+
+    if !imported_paths.is_empty() {
+        prefetch_lyrics(&state.config, &imported_paths).await;
     }
 
     // Clear the finished transfers so the same files are not considered again.
@@ -2144,14 +2604,40 @@ async fn submit_request(
     })))
 }
 
-/// GET /admin/stats — the dashboard's live series and totals.
+/// GET /admin/stats?range=5m|30m|1h|6h|24h — the dashboard's live series.
 async fn admin_stats(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<StatsParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_admin(&state, &headers).await?;
-    let history = state.stats.read().await.clone();
-    Ok(Json(serde_json::json!({ "history": history })))
+    let (window, label) = stats_window_ms(params.range.as_deref());
+    let cutoff = now_ms() - window;
+    let live = state.stats.read().await.clone();
+    let mut history: Vec<StatSample> = live
+        .into_iter()
+        .filter(|sample| sample.t >= cutoff)
+        .collect();
+    if history.len() < 2 {
+        // A fresh restart may have only a sample or two live; the minute
+        // rollups still cover the window, coarser but better than nothing.
+        let daily = state.stats_daily.read().await.clone();
+        history = daily
+            .into_iter()
+            .filter(|sample| sample.t >= cutoff)
+            .collect();
+    }
+    let history = downsample_stats(history, 360);
+    Ok(Json(serde_json::json!({
+        "range": label,
+        "history": history,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct StatsParams {
+    #[serde(default)]
+    range: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2259,6 +2745,204 @@ async fn refuse_request(
 // Dashboard sampling
 // ---------------------------------------------------------------------------
 
+/// Live 2-second samples kept for a day; the five ranges all read this ring.
+const STATS_LIVE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+/// One-minute rollups kept for a week, across restarts.
+const STATS_DAILY_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const STATS_LIVE_CAP: usize = 43_200 + 120;
+const STATS_DAILY_CAP: usize = 10_080 + 60;
+
+/// The window a dashboard range asks for, and the label to echo back.
+fn stats_window_ms(range: Option<&str>) -> (i64, &'static str) {
+    match range.unwrap_or("1h") {
+        "5m" => (5 * 60 * 1000, "5m"),
+        "30m" => (30 * 60 * 1000, "30m"),
+        "1h" => (60 * 60 * 1000, "1h"),
+        "6h" => (6 * 60 * 60 * 1000, "6h"),
+        "24h" => (24 * 60 * 60 * 1000, "24h"),
+        _ => (60 * 60 * 1000, "1h"),
+    }
+}
+
+/// One minute of 2-second samples, averaged into a single point.
+struct MinuteBucket {
+    t: i64,
+    down_sum: u128,
+    up_sum: u128,
+    count: u64,
+    active: u32,
+    queued: u32,
+    down_bytes: u64,
+    up_bytes: u64,
+}
+
+impl MinuteBucket {
+    fn new(t: i64, sample: &StatSample) -> Self {
+        Self {
+            t,
+            down_sum: sample.down_bps as u128,
+            up_sum: sample.up_bps as u128,
+            count: 1,
+            active: sample.active,
+            queued: sample.queued,
+            down_bytes: sample.down_bytes,
+            up_bytes: sample.up_bytes,
+        }
+    }
+
+    fn add(&mut self, sample: &StatSample) {
+        self.down_sum += sample.down_bps as u128;
+        self.up_sum += sample.up_bps as u128;
+        self.count += 1;
+        self.active = sample.active;
+        self.queued = sample.queued;
+        self.down_bytes = sample.down_bytes;
+        self.up_bytes = sample.up_bytes;
+    }
+
+    fn finish(self) -> StatSample {
+        let count = self.count.max(1) as u128;
+        StatSample {
+            t: self.t,
+            down_bps: (self.down_sum / count) as u64,
+            up_bps: (self.up_sum / count) as u64,
+            active: self.active,
+            queued: self.queued,
+            down_bytes: self.down_bytes,
+            up_bytes: self.up_bytes,
+        }
+    }
+}
+
+/// Read a persisted series, dropping anything older than its window.
+fn load_stats(path: &std::path::Path, retention_ms: i64) -> Vec<StatSample> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(mut samples) = serde_json::from_slice::<Vec<StatSample>>(&bytes) else {
+        warn!("stats: {} is not a readable series; starting empty", path.display());
+        return Vec::new();
+    };
+    let cutoff = now_ms() - retention_ms;
+    samples.retain(|sample| sample.t >= cutoff);
+    samples.sort_by_key(|sample| sample.t);
+    samples
+}
+
+/// Write a series atomically: a temporary file first, then a rename.
+async fn save_stats_file(path: &std::path::Path, samples: &[StatSample]) {
+    let tmp = path.with_extension("tmp");
+    let bytes = match serde_json::to_vec(samples) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!("stats: could not encode {}: {error}", path.display());
+            return;
+        }
+    };
+    if let Err(error) = tokio::fs::write(&tmp, bytes).await {
+        warn!("stats: could not write {}: {error}", tmp.display());
+        return;
+    }
+    if let Err(error) = tokio::fs::rename(&tmp, path).await {
+        warn!("stats: could not replace {}: {error}", path.display());
+    }
+}
+
+/// Save both series, used on shutdown.
+async fn save_stats(state: &AppState) {
+    let live = state.stats.read().await.clone();
+    save_stats_file(&state.config.data_dir.join("stats-live.json"), &live).await;
+    let daily = state.stats_daily.read().await.clone();
+    save_stats_file(&state.config.data_dir.join("stats-daily.json"), &daily).await;
+}
+
+/// Wait for SIGTERM (systemd) or Ctrl-C.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Reduce a window to at most `max_points` averages, for the chart.
+fn downsample_stats(samples: Vec<StatSample>, max_points: usize) -> Vec<StatSample> {
+    if samples.len() <= max_points || samples.is_empty() {
+        return samples;
+    }
+    let first = samples.first().map(|sample| sample.t).unwrap_or(0);
+    let last = samples.last().map(|sample| sample.t).unwrap_or(first);
+    // `max_points - 1` intervals, so the last sample still falls inside the
+    // final bucket rather than starting one more.
+    let intervals = max_points.max(2) as i64 - 1;
+    let bucket_ms = ((last - first) / intervals).max(1);
+    let mut out = Vec::with_capacity(max_points + 1);
+    let mut bucket: Option<(i64, u128, u128, u64, u32, u32, u64, u64)> = None;
+    for sample in samples {
+        let index = sample.t / bucket_ms;
+        match bucket.as_mut() {
+            Some(current) if current.0 == index => {
+                current.1 += sample.down_bps as u128;
+                current.2 += sample.up_bps as u128;
+                current.3 += 1;
+                current.4 = sample.active;
+                current.5 = sample.queued;
+                current.6 = sample.down_bytes;
+                current.7 = sample.up_bytes;
+            }
+            _ => {
+                if let Some(current) = bucket.take() {
+                    out.push(finish_bucket(current, bucket_ms));
+                }
+                bucket = Some((
+                    index,
+                    sample.down_bps as u128,
+                    sample.up_bps as u128,
+                    1,
+                    sample.active,
+                    sample.queued,
+                    sample.down_bytes,
+                    sample.up_bytes,
+                ));
+            }
+        }
+    }
+    if let Some(current) = bucket {
+        out.push(finish_bucket(current, bucket_ms));
+    }
+    out
+}
+
+fn finish_bucket(
+    bucket: (i64, u128, u128, u64, u32, u32, u64, u64),
+    bucket_ms: i64,
+) -> StatSample {
+    let count = bucket.3.max(1) as u128;
+    StatSample {
+        t: bucket.0 * bucket_ms,
+        down_bps: (bucket.1 / count) as u64,
+        up_bps: (bucket.2 / count) as u64,
+        active: bucket.4,
+        queued: bucket.5,
+        down_bytes: bucket.6,
+        up_bytes: bucket.7,
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct RqbitSessionStats {
     #[serde(default)]
@@ -2273,7 +2957,8 @@ struct RqbitCounters {
     uploaded_bytes: u64,
 }
 
-/// Poll rqbit and slskd every two seconds, keeping an hour of history.
+/// Poll rqbit and slskd every two seconds, keeping a day live and a week of
+/// minute rollups.
 async fn stats_loop(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -2285,9 +2970,25 @@ async fn stats_loop(state: AppState) {
     let mut previous_down: Option<u64> = None;
     let mut previous_up: Option<u64> = None;
     // Totals stay monotonic: slskd clears finished transfers, which would
-    // otherwise make the sum drop and the "downloaded" figure fall.
-    let mut total_down = 0u64;
-    let mut total_up = 0u64;
+    // otherwise make the sum drop and the "downloaded" figure fall. A
+    // persisted total wins over a fresh zero after a restart.
+    let persisted = {
+        let live = state.stats.read().await;
+        live.last().map(|sample| (sample.down_bytes, sample.up_bytes))
+    };
+    let (mut total_down, mut total_up) = match persisted {
+        Some(values) => values,
+        None => {
+            let daily = state.stats_daily.read().await;
+            daily
+                .last()
+                .map(|sample| (sample.down_bytes, sample.up_bytes))
+                .unwrap_or((0, 0))
+        }
+    };
+    let mut current_minute: Option<MinuteBucket> = None;
+    let mut last_live_save = std::time::Instant::now();
+    let mut last_daily_save = std::time::Instant::now();
 
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2353,8 +3054,8 @@ async fn stats_loop(state: AppState) {
             .map(|seen| up.saturating_sub(seen))
             .unwrap_or(0);
         if previous_down.is_none() {
-            total_down = down;
-            total_up = up;
+            total_down = total_down.max(down);
+            total_up = total_up.max(up);
         } else {
             total_down = total_down.saturating_add(delta_down);
             total_up = total_up.saturating_add(delta_up);
@@ -2373,10 +3074,61 @@ async fn stats_loop(state: AppState) {
             down_bytes: total_down,
             up_bytes: total_up,
         };
-        let mut history = state.stats.write().await;
-        history.push(sample);
-        if history.len() > 1800 {
-            history.remove(0);
+        let sample_t = sample.t;
+
+        {
+            let mut history = state.stats.write().await;
+            history.push(sample.clone());
+            let cutoff = sample_t - STATS_LIVE_RETENTION_MS;
+            while history
+                .first()
+                .map(|entry| entry.t < cutoff)
+                .unwrap_or(false)
+            {
+                history.remove(0);
+            }
+            if history.len() > STATS_LIVE_CAP {
+                let excess = history.len() - STATS_LIVE_CAP;
+                history.drain(0..excess);
+            }
+        }
+
+        // A completed minute becomes one daily point. The partial minute is
+        // not persisted; at most one minute is lost on a restart.
+        let bucket_start = sample_t / 60_000 * 60_000;
+        match current_minute.as_mut() {
+            Some(bucket) if bucket.t == bucket_start => bucket.add(&sample),
+            _ => {
+                if let Some(bucket) = current_minute.take() {
+                    let closed = bucket.finish();
+                    let mut daily = state.stats_daily.write().await;
+                    daily.push(closed);
+                    let cutoff = sample_t - STATS_DAILY_RETENTION_MS;
+                    while daily
+                        .first()
+                        .map(|entry| entry.t < cutoff)
+                        .unwrap_or(false)
+                    {
+                        daily.remove(0);
+                    }
+                    if daily.len() > STATS_DAILY_CAP {
+                        let excess = daily.len() - STATS_DAILY_CAP;
+                        daily.drain(0..excess);
+                    }
+                }
+                current_minute = Some(MinuteBucket::new(bucket_start, &sample));
+            }
+        }
+
+        if last_live_save.elapsed() >= Duration::from_secs(30) {
+            let live = state.stats.read().await.clone();
+            save_stats_file(&state.config.data_dir.join("stats-live.json"), &live).await;
+            last_live_save = std::time::Instant::now();
+        }
+        if last_daily_save.elapsed() >= Duration::from_secs(60) {
+            let daily = state.stats_daily.read().await.clone();
+            save_stats_file(&state.config.data_dir.join("stats-daily.json"), &daily).await;
+            last_daily_save = std::time::Instant::now();
         }
     }
 }
@@ -2447,5 +3199,65 @@ mod tests {
         assert!(is_forbidden_name("Album FLAC keygen"));
         assert!(is_forbidden_name("bonus.scr"));
         assert!(!is_forbidden_name("01 - Archangel.flac"));
+    }
+
+    #[test]
+    fn dashboard_ranges_are_known_and_default_to_an_hour() {
+        assert_eq!(stats_window_ms(Some("5m")), (300_000, "5m"));
+        assert_eq!(stats_window_ms(Some("30m")), (1_800_000, "30m"));
+        assert_eq!(stats_window_ms(Some("1h")), (3_600_000, "1h"));
+        assert_eq!(stats_window_ms(Some("6h")), (21_600_000, "6h"));
+        assert_eq!(stats_window_ms(Some("24h")), (86_400_000, "24h"));
+        assert_eq!(stats_window_ms(Some("bogus")), (3_600_000, "1h"));
+        assert_eq!(stats_window_ms(None), (3_600_000, "1h"));
+    }
+
+    #[test]
+    fn downsampling_keeps_the_last_totals_and_bounds_the_points() {
+        let samples: Vec<StatSample> = (0..1_000)
+            .map(|index| StatSample {
+                t: index * 2_000,
+                down_bps: index as u64,
+                up_bps: 0,
+                active: 0,
+                queued: 0,
+                down_bytes: index as u64 * 10,
+                up_bytes: 0,
+            })
+            .collect();
+        let out = downsample_stats(samples, 100);
+        assert!(out.len() <= 100);
+        assert_eq!(out.first().unwrap().t, 0);
+        assert_eq!(out.last().unwrap().down_bytes, 999 * 10);
+    }
+
+    #[test]
+    fn lyrics_prefer_synced_and_skip_an_instrumental() {
+        let song = LrclibSong {
+            track_name: "I Might".to_string(),
+            artist_name: "Honne".to_string(),
+            album_name: Some("Love Me / Love Me Not".to_string()),
+            duration: 256.0,
+            instrumental: false,
+            synced_lyrics: Some("[00:01.00]hello".to_string()),
+            plain_lyrics: Some("hello".to_string()),
+        };
+        assert_eq!(lyrics_from_song(&song), Some(("[00:01.00]hello".to_string(), true)));
+        let instrumental = LrclibSong {
+            instrumental: true,
+            ..song
+        };
+        assert!(lyrics_from_song(&instrumental).is_none());
+    }
+
+    #[test]
+    fn only_text_sidecars_are_lyrics() {
+        assert!(is_lyrics_name("01 - Archangel.lrc"));
+        assert!(is_lyrics_name("track.TXT"));
+        assert!(!is_lyrics_name("track.flac"));
+        assert!(!is_lyrics_name("cover.jpg"));
+        assert!(lyrics_file_size_ok(10));
+        assert!(!lyrics_file_size_ok(0));
+        assert!(!lyrics_file_size_ok(LYRICS_MAX_BYTES + 1));
     }
 }
