@@ -3287,4 +3287,36 @@ mod tests {
             PathBuf::from("/music/x/01.txt")
         );
     }
+
+    #[test]
+    fn soulseek_carries_a_matching_lyric_sidecar() {
+        let file = |name: &str, size: u64| SlskdFile {
+            filename: name.to_string(),
+            size,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let response = SlskdResponse {
+            username: "peer".to_string(),
+            files: vec![
+                file("Music/Artist/Album/01 First.flac", 30 * 1024 * 1024),
+                file("Music/Artist/Album/01 First.lrc", 200),
+                file("Music/Artist/Album/02 Second.flac", 30 * 1024 * 1024),
+                file("Music/Artist/Album/02 Second.lrc", 200),
+                file("Music/Artist/Album/notes.lrc", 200),
+                file("Music/Artist/Album/cover.jpg", 200),
+            ],
+        };
+        let pick = pick_soulseek(&[response], "Artist", "Album", None).expect("a pick");
+        let names: Vec<&str> = pick
+            .files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names.len(), 4);
+        assert!(names.iter().any(|name| name.ends_with("01 First.lrc")));
+        assert!(names.iter().any(|name| name.ends_with("02 Second.lrc")));
+        assert!(!names.iter().any(|name| name.ends_with("notes.lrc")));
+    }
 }
