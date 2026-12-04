@@ -1654,15 +1654,43 @@ fn lyrics_file_size_ok(bytes: u64) -> bool {
     (1..=LYRICS_MAX_BYTES).contains(&bytes)
 }
 
+/// Whether a text sidecar has an audio file with the same stem beside it. A
+/// release note ended in `.txt` and must not be filed as a lyric sheet, and a
+/// sidecar that matches no track would never be read by the scanner anyway.
+fn has_audio_sibling(source: &std::path::Path) -> bool {
+    let Some(parent) = source.parent() else {
+        return false;
+    };
+    let Some(stem) = source.file_stem() else {
+        return false;
+    };
+    let stem = stem.to_string_lossy();
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || !is_audio_name(&path.to_string_lossy()) {
+                continue;
+            }
+            if let Some(other) = path.file_stem() {
+                if other.to_string_lossy().eq_ignore_ascii_case(&stem) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A `.lrc`/`.txt` sidecar may enter the library: right extension, sane size,
-/// text rather than a binary, and ClamAV-clean. Unlike audio it is not probed;
-/// the scanner reads its encoding itself.
+/// text rather than a binary, a matching audio track beside it, and
+/// ClamAV-clean. Unlike audio it is not probed; the scanner reads its encoding
+/// itself.
 async fn validate_lyrics_file(
     source: &std::path::Path,
     quarantine: &std::path::Path,
 ) -> bool {
     let name = source.to_string_lossy().to_string();
-    if !is_lyrics_name(&name) || is_forbidden_name(&name) {
+    if !is_lyrics_name(&name) || is_forbidden_name(&name) || !has_audio_sibling(source) {
         return false;
     }
     match source.metadata() {
