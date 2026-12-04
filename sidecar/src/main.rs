@@ -1851,6 +1851,19 @@ async fn lrclib_lookup(
     best.and_then(|(_, song)| lyrics_from_song(song))
 }
 
+/// The sidecar path for a track: its full stem plus `.lrc`/`.txt`, not
+/// `with_extension`, which treats a dot inside the title as the extension
+/// ("01. I Might ◑" would become "01.lrc").
+fn lyrics_path(path: &std::path::Path, extension: &str) -> PathBuf {
+    let mut name = path
+        .file_stem()
+        .map(|stem| stem.to_os_string())
+        .unwrap_or_default();
+    name.push(".");
+    name.push(extension);
+    path.with_file_name(name)
+}
+
 /// Fetch and write lyrics for audio files that have no sheet of their own.
 /// Sequential and paced: LRCLIB asks for at most two requests a second.
 async fn prefetch_lyrics(config: &Config, files: &[PathBuf]) {
@@ -1863,8 +1876,7 @@ async fn prefetch_lyrics(config: &Config, files: &[PathBuf]) {
         if !is_audio_name(&name) || is_forbidden_name(&name) {
             continue;
         }
-        let stem = path.with_extension("");
-        if stem.with_extension("lrc").exists() || stem.with_extension("txt").exists() {
+        if lyrics_path(path, "lrc").exists() || lyrics_path(path, "txt").exists() {
             continue;
         }
         let Some(tags) = read_audio_tags(path).await else {
@@ -1875,9 +1887,9 @@ async fn prefetch_lyrics(config: &Config, files: &[PathBuf]) {
             continue;
         };
         let destination = if synced {
-            stem.with_extension("lrc")
+            lyrics_path(path, "lrc")
         } else {
-            stem.with_extension("txt")
+            lyrics_path(path, "txt")
         };
         if write_lyrics_file(config, &destination, &content).await {
             info!(
@@ -3259,5 +3271,20 @@ mod tests {
         assert!(lyrics_file_size_ok(10));
         assert!(!lyrics_file_size_ok(0));
         assert!(!lyrics_file_size_ok(LYRICS_MAX_BYTES + 1));
+    }
+
+    #[test]
+    fn lyrics_path_keeps_a_dotted_title() {
+        assert_eq!(
+            lyrics_path(
+                std::path::Path::new("/music/HONNE/01. I Might ◑.flac"),
+                "lrc"
+            ),
+            PathBuf::from("/music/HONNE/01. I Might ◑.lrc")
+        );
+        assert_eq!(
+            lyrics_path(std::path::Path::new("/music/x/01.flac"), "txt"),
+            PathBuf::from("/music/x/01.txt")
+        );
     }
 }
