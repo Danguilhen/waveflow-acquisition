@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -55,6 +56,8 @@ struct AppState {
     stats: Arc<RwLock<Vec<StatSample>>>,
     /// One-minute rollups kept for seven days, across restarts.
     stats_daily: Arc<RwLock<Vec<StatSample>>>,
+    /// Short-lived admin decisions, keyed by a hash of the session bearer.
+    identities: Arc<RwLock<HashMap<u64, (bool, std::time::Instant)>>>,
     /// Requests and their decisions, persisted under the data dir.
     requests: Arc<RwLock<Vec<AcquireRequest>>>,
 }
@@ -191,6 +194,7 @@ async fn main() -> Result<()> {
             &config.data_dir.join("stats-daily.json"),
             STATS_DAILY_RETENTION_MS,
         ))),
+        identities: Arc::new(RwLock::new(HashMap::new())),
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
@@ -2454,6 +2458,15 @@ struct Identity {
     admin: bool,
 }
 
+/// How long an admin decision is trusted before asking WaveFlow again.
+const IDENTITY_TTL: Duration = Duration::from_secs(30);
+
+fn token_key(token: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    hasher.finish()
+}
+
 async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, StatusCode> {
     let token = headers
         .get(header::AUTHORIZATION)
@@ -2466,6 +2479,16 @@ async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, Sta
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    let key = token_key(token);
+    {
+        let cache = state.identities.read().await;
+        if let Some((admin, at)) = cache.get(&key) {
+            if at.elapsed() < IDENTITY_TTL {
+                return Ok(Identity { admin: *admin });
+            }
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -2474,18 +2497,29 @@ async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, Sta
         "{}/api/v2/admin/users",
         state.config.waveflow_url.trim_end_matches('/')
     );
-    let response = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    match response.status().as_u16() {
-        200 => Ok(Identity { admin: true }),
-        403 => Ok(Identity { admin: false }),
-        401 => Err(StatusCode::UNAUTHORIZED),
-        _ => Err(StatusCode::BAD_GATEWAY),
+    let response = match client.get(&url).bearer_auth(token).send().await {
+        Ok(response) => response,
+        // WaveFlow being slow or down is not the listener's session expiring:
+        // a 401 here would send the browser through a renewal and possibly a
+        // sign-out. Say the upstream failed instead, and let the client keep
+        // the curve it already has.
+        Err(error) => {
+            warn!("identify: WaveFlow unreachable: {error}");
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+    };
+    let admin = match response.status().as_u16() {
+        200 => true,
+        403 => false,
+        401 => return Err(StatusCode::UNAUTHORIZED),
+        _ => return Err(StatusCode::BAD_GATEWAY),
+    };
+    {
+        let mut cache = state.identities.write().await;
+        cache.retain(|_, (_, at)| at.elapsed() < IDENTITY_TTL);
+        cache.insert(key, (admin, std::time::Instant::now()));
     }
+    Ok(Identity { admin })
 }
 
 async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
