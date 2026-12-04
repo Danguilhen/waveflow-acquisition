@@ -202,6 +202,11 @@ async fn main() -> Result<()> {
     let stats_state = state.clone();
     tokio::spawn(async move { stats_loop(stats_state).await });
 
+    // A restart in the middle of an acquisition leaves it "acquiring"; pick
+    // it up again instead of stranding the request.
+    let resume_state = Arc::new(state.clone());
+    tokio::spawn(async move { resume_acquiring(resume_state).await });
+
     // The importer moves finished torrents into the library's folder and asks
     // WaveFlow to scan it. Off unless a folder is named, so a sidecar with no
     // library keeps behaving as before.
@@ -2576,8 +2581,8 @@ struct SubmitRequest {
     user: Option<String>,
 }
 
-/// POST /request — anyone signed in. Admins acquire at once; everyone else is
-/// queued for approval.
+/// POST /request — anyone signed in. Admins acquire in the background;
+/// everyone else is queued for approval.
 async fn submit_request(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2591,35 +2596,41 @@ async fn submit_request(
     }
 
     if identity.admin {
-        let outcome = try_acquire(&state, &artist, &title, body.mbid.as_deref()).await?;
-        let status = match outcome {
-            AcquireOutcome::Acquired => "acquired",
-            AcquireOutcome::NotFound => "notfound",
-        };
-        // Keep the request either way: an administrator's own success should
-        // still read as requested after a reload, and a miss is a gap the
-        // dashboard should show even though it needed no approval.
-        let stored = match outcome {
-            AcquireOutcome::Acquired => "approved",
-            AcquireOutcome::NotFound => "notfound",
-        };
+        let user = body.user;
         let request = AcquireRequest {
             id: new_request_id(),
-            artist,
-            title,
+            artist: artist.clone(),
+            title: title.clone(),
             year: body.year,
-            mbid: body.mbid,
-            user: body.user.clone(),
-            status: stored.to_string(),
+            mbid: body.mbid.clone(),
+            user: user.clone(),
+            status: "acquiring".to_string(),
             created_at: now_ms(),
-            decided_by: body.user,
+            decided_by: user,
         };
         {
             let mut requests = state.requests.write().await;
-            requests.insert(0, request);
+            requests.insert(0, request.clone());
             save_requests(&state, &requests).await;
         }
-        return Ok(Json(serde_json::json!({ "status": status })));
+        info!(
+            "request accepted: {} - {} (by {})",
+            request.artist,
+            request.title,
+            request.user.as_deref().unwrap_or("an administrator")
+        );
+        // The search can take half a minute. The browser gets its answer now;
+        // the work continues even if the page is closed or the connection
+        // drops, which is what a request means.
+        let background = state.clone();
+        let id = request.id.clone();
+        tokio::spawn(async move {
+            acquire_in_background(background, id, artist, title, body.mbid).await;
+        });
+        return Ok(Json(serde_json::json!({
+            "status": "acquiring",
+            "id": request.id,
+        })));
     }
 
     let request = AcquireRequest {
@@ -2648,6 +2659,77 @@ async fn submit_request(
         "status": "pending",
         "id": request.id,
     })))
+}
+
+/// Run one acquisition, then record what became of it. Kept out of the HTTP
+/// handler so a slow Soulseek search is not tied to a browser connection.
+async fn acquire_in_background(
+    state: Arc<AppState>,
+    id: String,
+    artist: String,
+    title: String,
+    mbid: Option<String>,
+) {
+    // A resume may have read the request before another task finished it.
+    // Only an `acquiring` request still needs the search.
+    {
+        let requests = state.requests.read().await;
+        let still_acquiring = requests
+            .iter()
+            .find(|request| request.id == id)
+            .map(|request| request.status == "acquiring")
+            .unwrap_or(false);
+        if !still_acquiring {
+            return;
+        }
+    }
+    match try_acquire(&state, &artist, &title, mbid.as_deref()).await {
+        Ok(AcquireOutcome::Acquired) => {
+            set_request_status(&state, &id, "approved").await;
+            info!("request acquired: {artist} - {title}");
+        }
+        Ok(AcquireOutcome::NotFound) => {
+            set_request_status(&state, &id, "notfound").await;
+            info!("request not found: {artist} - {title}");
+        }
+        Err(status) => {
+            set_request_status(&state, &id, "notfound").await;
+            warn!("request {id} failed ({status:?}): {artist} - {title}");
+        }
+    }
+}
+
+async fn set_request_status(state: &AppState, id: &str, status: &str) {
+    let mut requests = state.requests.write().await;
+    if let Some(request) = requests.iter_mut().find(|request| request.id == id) {
+        request.status = status.to_string();
+    }
+    save_requests(state, &requests).await;
+}
+
+/// Re-run any acquisition a restart interrupted. `acquiring` is the only
+/// status that means "accepted but not yet decided".
+async fn resume_acquiring(state: Arc<AppState>) {
+    let pending: Vec<(String, String, String, Option<String>)> = {
+        let requests = state.requests.read().await;
+        requests
+            .iter()
+            .filter(|request| request.status == "acquiring")
+            .map(|request| {
+                (
+                    request.id.clone(),
+                    request.artist.clone(),
+                    request.title.clone(),
+                    request.mbid.clone(),
+                )
+            })
+            .collect()
+    };
+    for (id, artist, title, mbid) in pending {
+        info!("resuming acquisition: {artist} - {title}");
+        let state = state.clone();
+        tokio::spawn(acquire_in_background(state, id, artist, title, mbid));
+    }
 }
 
 /// GET /admin/stats?range=5m|30m|1h|6h|24h — the dashboard's live series.
@@ -2738,35 +2820,45 @@ async fn admin_requests(
     Ok(Json(serde_json::json!({ "requests": requests })))
 }
 
-/// POST /admin/requests/:id/approve — acquire, then record the outcome.
+/// POST /admin/requests/:id/approve — accept now, acquire in the background.
 async fn approve_request(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_admin(&state, &headers).await?;
-    let (artist, title, mbid) = {
+    let (artist, title, mbid, status) = {
         let requests = state.requests.read().await;
         let request = requests
             .iter()
             .find(|request| request.id == id)
             .ok_or(StatusCode::NOT_FOUND)?;
-        (request.artist.clone(), request.title.clone(), request.mbid.clone())
+        (
+            request.artist.clone(),
+            request.title.clone(),
+            request.mbid.clone(),
+            request.status.clone(),
+        )
     };
-    let outcome = try_acquire(&state, &artist, &title, mbid.as_deref()).await?;
-    let status = match outcome {
-        AcquireOutcome::Acquired => "approved",
-        AcquireOutcome::NotFound => "notfound",
-    };
+    // A second click, or a request a previous start already resumed, must not
+    // start a second download.
+    if status == "acquiring" || status == "approved" {
+        return Ok(Json(serde_json::json!({ "status": status })));
+    }
     {
         let mut requests = state.requests.write().await;
         if let Some(request) = requests.iter_mut().find(|request| request.id == id) {
-            request.status = status.to_string();
+            request.status = "acquiring".to_string();
             request.decided_by = Some("admin".to_string());
         }
         save_requests(&state, &requests).await;
     }
-    Ok(Json(serde_json::json!({ "status": status })))
+    let background = state.clone();
+    let background_id = id.clone();
+    tokio::spawn(async move {
+        acquire_in_background(background, background_id, artist, title, mbid).await;
+    });
+    Ok(Json(serde_json::json!({ "status": "acquiring" })))
 }
 
 /// POST /admin/requests/:id/refuse — decline without acquiring.
