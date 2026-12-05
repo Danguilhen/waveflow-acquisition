@@ -88,7 +88,11 @@ struct AcquireRequest {
     /// Who asked, from their WaveFlow session.
     #[serde(default)]
     user: Option<String>,
-    /// pending | approved | refused | notfound
+    /// What they typed in the search box. A track title that led to this album
+    /// is a useful hint for matching a folder whose name differs.
+    #[serde(default)]
+    query: Option<String>,
+    /// pending | acquiring | approved | refused | notfound
     status: String,
     created_at: i64,
     #[serde(default)]
@@ -319,12 +323,23 @@ async fn search(
     let results = match search_musicbrainz(&q).await {
         Ok(results) => results,
         Err(err) => {
+            // A 503, a timeout or any other failure is not "nothing was
+            // found": do not remember it as an empty answer. The next search
+            // must be allowed to ask again.
             warn!("MusicBrainz search failed for {q:?}: {err}");
-            Vec::new()
+            return Json(Vec::new());
         }
     };
 
-    state.searches.write().await.insert(q.clone(), results.clone());
+    // Successful answers are cached; successful empty answers are not, so a
+    // query that MusicBrainz had not indexed yet is retried next time.
+    if !results.is_empty() {
+        state
+            .searches
+            .write()
+            .await
+            .insert(q.clone(), results.clone());
+    }
     Json(results)
 }
 
@@ -400,6 +415,46 @@ struct MbArtistCredit {
     name: String,
 }
 
+/// A recording search result. `releases` carries the release group each
+/// recording appears on, which is how a track query reaches an album.
+#[derive(Debug, Deserialize)]
+struct MbRecordingResponse {
+    #[serde(default)]
+    recordings: Vec<MbRecording>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRecording {
+    #[serde(default)]
+    title: String,
+    #[serde(rename = "artist-credit", default)]
+    artist_credit: Vec<MbArtistCredit>,
+    #[serde(default)]
+    releases: Vec<MbRecordingRelease>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRecordingRelease {
+    #[serde(default, rename = "release-group")]
+    release_group: Option<MbRecordingReleaseGroup>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRecordingReleaseGroup {
+    id: String,
+    title: String,
+    #[serde(rename = "primary-type")]
+    primary_type: Option<String>,
+    #[serde(rename = "secondary-types", default)]
+    secondary_types: Vec<String>,
+    #[serde(rename = "first-release-date")]
+    first_release_date: Option<String>,
+    #[serde(rename = "artist-credit", default)]
+    artist_credit: Vec<MbArtistCredit>,
+}
+
 /// MusicBrainz asks clients to identify themselves and to send at most one
 /// request a second. Both are honoured here.
 const MUSICBRAINZ_USER_AGENT: &str =
@@ -420,57 +475,175 @@ async fn musicbrainz_throttle() {
     *last = Some(std::time::Instant::now());
 }
 
-/// Ask MusicBrainz for release groups matching `query`.
+/// Ask MusicBrainz for release groups matching `query`, and fall back to
+/// recording search when the query names a track rather than an album.
 async fn search_musicbrainz(query: &str) -> Result<Vec<MusicResult>> {
     let client = musicbrainz_client()?;
+    let mut results = Vec::new();
+    let mut direct_error = None;
+    match search_release_groups(&client, query).await {
+        Ok(groups) => results = groups,
+        Err(error) => direct_error = Some(error),
+    }
+
+    let strong = results.iter().any(|result| search_matches(result, query));
+    if results.is_empty() || !strong {
+        match search_recordings(&client, query).await {
+            Ok(recordings) => {
+                let mut seen: HashSet<String> =
+                    results.iter().map(|result| result.mbid.clone()).collect();
+                for result in recording_results(recordings) {
+                    if seen.insert(result.mbid.clone()) {
+                        results.push(result);
+                    }
+                }
+            }
+            Err(error) => {
+                warn!("MusicBrainz recording search failed for {query:?}: {error}");
+                if results.is_empty() {
+                    if let Some(original) = direct_error {
+                        return Err(original);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        if let Some(original) = direct_error {
+            return Err(original);
+        }
+    }
+    results.truncate(25);
+    Ok(results)
+}
+
+async fn search_release_groups(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<MusicResult>> {
     let url = format!(
         "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=25",
         urlencoding(query)
     );
-    let body: MbResponse = musicbrainz_get(&client, &url).await?;
-
+    let body: MbResponse = musicbrainz_get(client, &url).await?;
     Ok(body
         .release_groups
         .into_iter()
         .map(|group| {
-            let MbReleaseGroup {
-                id,
-                title,
-                primary_type,
-                secondary_types,
-                first_release_date,
-                artist_credit,
-            } = group;
-            let artist = artist_credit
-                .iter()
-                .map(|credit| credit.name.trim())
-                .filter(|name| !name.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let year = first_release_date
-                .as_deref()
-                .and_then(|date| date.get(0..4))
-                .and_then(|year| year.parse::<i32>().ok());
-            let kind = primary_type.map(|primary| {
-                if secondary_types.is_empty() {
-                    primary
-                } else {
-                    format!("{primary} · {}", secondary_types.join(", "))
-                }
-            });
-            MusicResult {
-                mbid: id,
-                title,
-                artist: if artist.is_empty() {
-                    "Unknown artist".to_string()
-                } else {
-                    artist
-                },
-                year,
-                kind,
-            }
+            music_result(
+                &group.id,
+                &group.title,
+                group.primary_type,
+                group.secondary_types,
+                group.first_release_date,
+                &group.artist_credit,
+            )
         })
         .collect())
+}
+
+async fn search_recordings(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<MbRecording>> {
+    let url = format!(
+        "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=25&inc=releases+release-groups+artist-credits",
+        urlencoding(query)
+    );
+    let body: MbRecordingResponse = musicbrainz_get(client, &url).await?;
+    Ok(body.recordings)
+}
+
+/// The release groups a recording search points at, oldest first as the API
+/// returned them. Dedupe by release-group id; a recording can appear on a
+/// dozen compilations.
+fn recording_results(recordings: Vec<MbRecording>) -> Vec<MusicResult> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut results = Vec::new();
+    for recording in recordings {
+        for release in recording.releases {
+            let MbRecordingRelease {
+                release_group,
+                date,
+            } = release;
+            let Some(group) = release_group else {
+                continue;
+            };
+            if !seen.insert(group.id.clone()) {
+                continue;
+            }
+            let credits = if group.artist_credit.is_empty() {
+                &recording.artist_credit
+            } else {
+                &group.artist_credit
+            };
+            let first_release_date = group.first_release_date.clone().or(date);
+            results.push(music_result(
+                &group.id,
+                &group.title,
+                group.primary_type,
+                group.secondary_types,
+                first_release_date,
+                credits,
+            ));
+        }
+    }
+    results
+}
+
+fn music_result(
+    id: &str,
+    title: &str,
+    primary_type: Option<String>,
+    secondary_types: Vec<String>,
+    first_release_date: Option<String>,
+    artist_credit: &[MbArtistCredit],
+) -> MusicResult {
+    let artist = artist_credit
+        .iter()
+        .map(|credit| credit.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let year = first_release_date
+        .as_deref()
+        .and_then(|date| date.get(0..4))
+        .and_then(|year| year.parse::<i32>().ok());
+    let kind = primary_type.map(|primary| {
+        if secondary_types.is_empty() {
+            primary
+        } else {
+            format!("{primary} · {}", secondary_types.join(", "))
+        }
+    });
+    MusicResult {
+        mbid: id.to_string(),
+        title: title.to_string(),
+        artist: if artist.is_empty() {
+            "Unknown artist".to_string()
+        } else {
+            artist
+        },
+        year,
+        kind,
+    }
+}
+
+/// Whether one of the direct release-group results already carries the query
+/// as an album title. If not, the query is probably a track title and the
+/// recording fallback is worth a request.
+fn search_matches(result: &MusicResult, query: &str) -> bool {
+    let query = normalize(query);
+    if query.is_empty() {
+        return false;
+    }
+    let haystack = normalize(&format!("{} {}", result.artist, result.title));
+    haystack.contains(&query)
+        || query
+            .split_whitespace()
+            .all(|token| haystack.contains(token))
 }
 
 /// A MusicBrainz mbid is a lowercase hex UUID.
@@ -730,7 +903,7 @@ async fn acquire(
     if artist.is_empty() || title.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    match try_acquire(&state, &artist, &title, params.mbid.as_deref()).await? {
+    match try_acquire(&state, &artist, &title, params.mbid.as_deref(), None).await? {
         AcquireOutcome::Acquired => Ok(Json(serde_json::json!({ "ok": true }))),
         AcquireOutcome::NotFound => Err(StatusCode::NOT_FOUND),
     }
@@ -749,13 +922,19 @@ async fn try_acquire(
     artist: &str,
     title: &str,
     mbid: Option<&str>,
+    query: Option<&str>,
 ) -> Result<AcquireOutcome, StatusCode> {
     info!("acquire: {artist} - {title}: resolving track count");
-    let expected_tracks = expected_track_count(state, mbid).await;
+    let expectation = release_expectation(state, mbid).await;
+    let expected_tracks = expectation.as_ref().map(|release| release.count);
+    let track_titles: &[String] = expectation
+        .as_ref()
+        .map(|release| release.track_titles.as_slice())
+        .unwrap_or(&[]);
     info!("acquire: {artist} - {title}: expected tracks {expected_tracks:?}");
 
     info!("acquire: {artist} - {title}: searching torrents");
-    let torrent = find_release(artist, title).await;
+    let torrent = find_release(artist, title, query).await;
     info!(
         "acquire: {artist} - {title}: torrent result {:?}",
         torrent.as_ref().map(|row| row.title.clone())
@@ -777,8 +956,16 @@ async fn try_acquire(
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if let Some(pick) =
-            find_soulseek_release(&client, &base, artist, title, expected_tracks).await
+        if let Some(pick) = find_soulseek_release(
+            &client,
+            &base,
+            artist,
+            title,
+            expected_tracks,
+            query,
+            track_titles,
+        )
+        .await
         {
             info!(
                 "soulseek: chose {} file(s) from {} for {}",
@@ -798,29 +985,51 @@ async fn try_acquire(
 }
 
 /// The track count of a release, from MusicBrainz (cached), for confidence.
-async fn expected_track_count(state: &AppState, mbid: Option<&str>) -> Option<usize> {
+/// What a release should look like on disk: how many tracks, and their
+/// titles. The titles confirm a folder whose own album name differs.
+#[derive(Debug, Clone)]
+struct ReleaseExpectation {
+    count: usize,
+    track_titles: Vec<String>,
+}
+
+async fn release_expectation(
+    state: &AppState,
+    mbid: Option<&str>,
+) -> Option<ReleaseExpectation> {
     let mbid = mbid.filter(|mbid| is_valid_mbid(mbid))?;
     if let Some(cached) = state.releases.read().await.get(mbid) {
         info!("acquire: track count for {mbid} from cache");
-        return Some(cached.tracks.len()).filter(|count| *count > 0);
+        return Some(expectation_from_detail(cached));
     }
     info!("acquire: fetching track count for {mbid}");
     let client = musicbrainz_client().ok()?;
     match fetch_release_detail(&client, mbid).await {
         Ok(detail) => {
             info!("acquire: track count for {mbid}: {}", detail.tracks.len());
-            let count = detail.tracks.len();
+            let expectation = expectation_from_detail(&detail);
             state
                 .releases
                 .write()
                 .await
                 .insert(mbid.to_string(), detail);
-            Some(count).filter(|count| *count > 0)
+            Some(expectation)
         }
         Err(error) => {
             warn!("acquire: track count for {mbid} failed: {error}");
             None
         }
+    }
+}
+
+fn expectation_from_detail(detail: &ReleaseDetail) -> ReleaseExpectation {
+    ReleaseExpectation {
+        count: detail.tracks.len(),
+        track_titles: detail
+            .tracks
+            .iter()
+            .map(|track| track.title.clone())
+            .collect(),
     }
 }
 
@@ -899,12 +1108,20 @@ async fn add_torrent(
 /// title differently; the artist alone misses nothing but is too broad. So ask
 /// with all of the title, then its first few words, then the artist alone, and
 /// choose among everything that came back.
-async fn find_release(artist: &str, title: &str) -> Option<TorrentResult> {
+async fn find_release(artist: &str, title: &str, query: Option<&str>) -> Option<TorrentResult> {
     let artist_norm = normalize(artist);
     let title_tokens = significant_tokens(title);
+    let hint_tokens = query.map(significant_tokens).unwrap_or_default();
 
     let mut queries: Vec<String> = Vec::new();
     queries.push(format!("{artist_norm} {}", title_tokens.join(" ")).trim().to_string());
+    if !hint_tokens.is_empty() {
+        queries.push(
+            format!("{artist_norm} {}", hint_tokens.join(" "))
+                .trim()
+                .to_string(),
+        );
+    }
     if title_tokens.len() > 1 {
         let short = title_tokens.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
         queries.push(format!("{artist_norm} {short}").trim().to_string());
@@ -913,8 +1130,9 @@ async fn find_release(artist: &str, title: &str) -> Option<TorrentResult> {
 
     let mut rows: Vec<TorrentResult> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut searched: HashSet<String> = HashSet::new();
     for query in queries {
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || !searched.insert(query.clone()) {
             continue;
         }
         info!("acquire: indexer query {query:?}");
@@ -933,7 +1151,7 @@ async fn find_release(artist: &str, title: &str) -> Option<TorrentResult> {
         }
     }
 
-    pick_best_release(&rows, artist, title).cloned()
+    pick_best_release(&rows, artist, title, query).cloned()
 }
 
 /// Pick the indexer row most likely to be the release asked for.
@@ -945,16 +1163,18 @@ fn pick_best_release<'a>(
     rows: &'a [TorrentResult],
     artist: &str,
     title: &str,
+    query: Option<&str>,
 ) -> Option<&'a TorrentResult> {
     let artist_token = first_token(artist);
     let title_tokens = significant_tokens(title);
+    let hint_tokens = query.map(significant_tokens).unwrap_or_default();
     let needed = (title_tokens.len() + 1) / 2;
 
     let mut best: Option<&TorrentResult> = None;
     let mut best_score = i64::MIN;
     for row in rows {
         let haystack = normalize(&row.title);
-        let artist_hit = !artist_token.is_empty() && haystack.contains(&artist_token);
+        let artist_hit = artist_token.is_empty() || haystack.contains(&artist_token);
         if !artist_hit {
             continue;
         }
@@ -962,7 +1182,13 @@ fn pick_best_release<'a>(
             .iter()
             .filter(|token| haystack.contains(token.as_str()))
             .count();
-        if !title_tokens.is_empty() && hits < needed.max(1) {
+        let hint_hits = hint_tokens
+            .iter()
+            .filter(|token| haystack.contains(token.as_str()))
+            .count();
+        let title_ok = title_tokens.is_empty() || hits >= needed.max(1);
+        let hint_ok = !hint_tokens.is_empty() && hint_hits >= 1;
+        if !title_ok && !hint_ok {
             continue;
         }
         let mut score = row.seeds.unwrap_or(0) as i64;
@@ -970,6 +1196,7 @@ fn pick_best_release<'a>(
         if !title_tokens.is_empty() {
             score += (hits as i64) * 4_000 / title_tokens.len() as i64;
         }
+        score += hint_hits as i64 * 800;
         // A lossless torrent at comparable seeds is the better grab. The
         // bonus is small enough that a healthy MP3 still wins a tie on
         // availability, but the FLAC beats another one-seed MP3.
@@ -989,11 +1216,14 @@ fn pick_best_release<'a>(
     best
 }
 
-/// Lowercase, alphanumerics and single spaces only.
+/// Lowercase, Unicode letters and digits, single spaces only. This keeps
+/// Korean, Japanese, Cyrillic and accented names as words instead of erasing
+/// them, which is what made a Korean album unmatchable.
 fn normalize(value: &str) -> String {
     value
+        .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2174,10 +2404,18 @@ fn pick_soulseek(
     artist: &str,
     title: &str,
     expected_tracks: Option<usize>,
+    query: Option<&str>,
+    track_titles: &[String],
 ) -> Option<SoulseekPick> {
     let artist_token = first_token(artist);
     let title_tokens = significant_tokens(title);
+    let hint_tokens = query.map(significant_tokens).unwrap_or_default();
     let needed = (title_tokens.len() + 1) / 2;
+    let expected_titles: Vec<String> = track_titles
+        .iter()
+        .map(|track| normalize(track))
+        .filter(|track| track.chars().count() >= 3)
+        .collect();
     let mut best: Option<(i64, SoulseekPick)> = None;
 
     for response in responses {
@@ -2254,14 +2492,26 @@ fn pick_soulseek(
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            if !artist_token.is_empty() && !haystack.contains(&artist_token) {
+            let artist_hit = artist_token.is_empty() || haystack.contains(&artist_token);
+            if !artist_hit {
                 continue;
             }
             let hits = title_tokens
                 .iter()
                 .filter(|token| haystack.contains(token.as_str()))
                 .count();
-            if !title_tokens.is_empty() && hits < needed.max(1) {
+            let hint_hits = hint_tokens
+                .iter()
+                .filter(|token| haystack.contains(token.as_str()))
+                .count();
+            let track_hits = expected_titles
+                .iter()
+                .filter(|track| haystack.contains(track.as_str()))
+                .count();
+            let title_ok = title_tokens.is_empty() || hits >= needed.max(1);
+            let hint_ok = !hint_tokens.is_empty() && hint_hits >= 1;
+            let track_ok = track_hits >= 1;
+            if !title_ok && !hint_ok && !track_ok {
                 continue;
             }
             let quality = audio
@@ -2277,7 +2527,11 @@ fn pick_soulseek(
             let track_penalty = expected_tracks
                 .map(|expected| (expected as i64 - audio.len() as i64).abs())
                 .unwrap_or(0);
-            let score = (hits as i64) * 1000 + quality * 100 - track_penalty * 10;
+            let score = (hits as i64) * 1000
+                + (hint_hits as i64) * 800
+                + (track_hits as i64) * 200
+                + quality * 100
+                - track_penalty * 10;
             // Sidecars that belong to a chosen track travel with it: a peer
             // often ships a `.lrc` beside each song, and that sheet is safer
             // and better timed than anything fetched later.
@@ -2339,10 +2593,34 @@ async fn find_soulseek_release(
     artist: &str,
     title: &str,
     expected_tracks: Option<usize>,
+    query: Option<&str>,
+    track_titles: &[String],
 ) -> Option<SoulseekPick> {
-    for query in [format!("{artist} {title}"), artist.to_string()] {
-        let responses = soulseek_search(client, base, &query).await;
-        if let Some(pick) = pick_soulseek(&responses, artist, title, expected_tracks) {
+    let hint = query
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_string);
+    let mut search_queries: Vec<String> = vec![format!("{artist} {title}")];
+    if let Some(hint) = &hint {
+        if !hint.eq_ignore_ascii_case(title) && !hint.eq_ignore_ascii_case(artist) {
+            search_queries.push(format!("{artist} {hint}"));
+        }
+    }
+    search_queries.push(artist.to_string());
+    let mut searched: HashSet<String> = HashSet::new();
+    for search_query in search_queries {
+        if !searched.insert(search_query.to_lowercase()) {
+            continue;
+        }
+        let responses = soulseek_search(client, base, &search_query).await;
+        if let Some(pick) = pick_soulseek(
+            &responses,
+            artist,
+            title,
+            expected_tracks,
+            hint.as_deref(),
+            track_titles,
+        ) {
             return Some(pick);
         }
     }
@@ -2686,6 +2964,8 @@ struct SubmitRequest {
     mbid: Option<String>,
     #[serde(default)]
     user: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
 }
 
 /// POST /request — anyone signed in. Admins acquire in the background;
@@ -2711,6 +2991,7 @@ async fn submit_request(
             year: body.year,
             mbid: body.mbid.clone(),
             user: user.clone(),
+            query: body.query.clone(),
             status: "acquiring".to_string(),
             created_at: now_ms(),
             decided_by: user,
@@ -2731,8 +3012,9 @@ async fn submit_request(
         // drops, which is what a request means.
         let background = state.clone();
         let id = request.id.clone();
+        let query = body.query;
         tokio::spawn(async move {
-            acquire_in_background(background, id, artist, title, body.mbid).await;
+            acquire_in_background(background, id, artist, title, body.mbid, query).await;
         });
         return Ok(Json(serde_json::json!({
             "status": "acquiring",
@@ -2747,6 +3029,7 @@ async fn submit_request(
         year: body.year,
         mbid: body.mbid,
         user: body.user,
+        query: body.query,
         status: "pending".to_string(),
         created_at: now_ms(),
         decided_by: None,
@@ -2776,6 +3059,7 @@ async fn acquire_in_background(
     artist: String,
     title: String,
     mbid: Option<String>,
+    query: Option<String>,
 ) {
     // A resume may have read the request before another task finished it.
     // Only an `acquiring` request still needs the search.
@@ -2790,7 +3074,7 @@ async fn acquire_in_background(
             return;
         }
     }
-    match try_acquire(&state, &artist, &title, mbid.as_deref()).await {
+    match try_acquire(&state, &artist, &title, mbid.as_deref(), query.as_deref()).await {
         Ok(AcquireOutcome::Acquired) => {
             set_request_status(&state, &id, "approved").await;
             info!("request acquired: {artist} - {title}");
@@ -2817,7 +3101,7 @@ async fn set_request_status(state: &AppState, id: &str, status: &str) {
 /// Re-run any acquisition a restart interrupted. `acquiring` is the only
 /// status that means "accepted but not yet decided".
 async fn resume_acquiring(state: Arc<AppState>) {
-    let pending: Vec<(String, String, String, Option<String>)> = {
+    let pending: Vec<(String, String, String, Option<String>, Option<String>)> = {
         let requests = state.requests.read().await;
         requests
             .iter()
@@ -2828,14 +3112,15 @@ async fn resume_acquiring(state: Arc<AppState>) {
                     request.artist.clone(),
                     request.title.clone(),
                     request.mbid.clone(),
+                    request.query.clone(),
                 )
             })
             .collect()
     };
-    for (id, artist, title, mbid) in pending {
+    for (id, artist, title, mbid, query) in pending {
         info!("resuming acquisition: {artist} - {title}");
         let state = state.clone();
-        tokio::spawn(acquire_in_background(state, id, artist, title, mbid));
+        tokio::spawn(acquire_in_background(state, id, artist, title, mbid, query));
     }
 }
 
@@ -2934,7 +3219,7 @@ async fn approve_request(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_admin(&state, &headers).await?;
-    let (artist, title, mbid, status) = {
+    let (artist, title, mbid, status, query) = {
         let requests = state.requests.read().await;
         let request = requests
             .iter()
@@ -2945,6 +3230,7 @@ async fn approve_request(
             request.title.clone(),
             request.mbid.clone(),
             request.status.clone(),
+            request.query.clone(),
         )
     };
     // A second click, or a request a previous start already resumed, must not
@@ -2963,7 +3249,7 @@ async fn approve_request(
     let background = state.clone();
     let background_id = id.clone();
     tokio::spawn(async move {
-        acquire_in_background(background, background_id, artist, title, mbid).await;
+        acquire_in_background(background, background_id, artist, title, mbid, query).await;
     });
     Ok(Json(serde_json::json!({ "status": "acquiring" })))
 }
@@ -3401,7 +3687,7 @@ mod tests {
             row("Burial - Untrue (2007) [FLAC]", 5),
             row("Burial - Untrue EP", 50),
         ];
-        let best = pick_best_release(&rows, "Burial", "Untrue").unwrap();
+        let best = pick_best_release(&rows, "Burial", "Untrue", None).unwrap();
         assert!(best.title.contains("Burial"));
     }
 
@@ -3411,19 +3697,109 @@ mod tests {
             row("HONNE - no song without you (2020)", 40),
             row("Honne - Warm on a Cold Night (2016)", 20),
         ];
-        assert!(pick_best_release(&rows, "HONNE", "Love Me / Love Me Not").is_none());
+        assert!(pick_best_release(&rows, "HONNE", "Love Me / Love Me Not", None).is_none());
     }
 
     #[test]
     fn returns_none_when_nothing_matches() {
         let rows = vec![row("Nope", 3), row("Also nope", 9)];
-        assert!(pick_best_release(&rows, "Burial", "Untrue").is_none());
+        assert!(pick_best_release(&rows, "Burial", "Untrue", None).is_none());
+    }
+
+    #[test]
+    fn search_matches_prefers_an_album_title_but_not_a_track_title() {
+        let album = MusicResult {
+            mbid: "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e".to_string(),
+            title: "Kim Bum Soo".to_string(),
+            artist: "김범수".to_string(),
+            year: Some(2008),
+            kind: Some("Album".to_string()),
+        };
+        assert!(search_matches(&album, "Kim Bum Soo"));
+        assert!(search_matches(&album, "김범수"));
+        assert!(!search_matches(&album, "슬픔활용법"));
+    }
+
+    #[test]
+    fn a_recording_maps_to_its_release_group() {
+        let recording = MbRecording {
+            title: "Sadness Guide".to_string(),
+            artist_credit: vec![MbArtistCredit {
+                name: "김범수".to_string(),
+            }],
+            releases: vec![MbRecordingRelease {
+                date: Some("2008-08-19".to_string()),
+                release_group: Some(MbRecordingReleaseGroup {
+                    id: "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e".to_string(),
+                    title: "Kim Bum Soo".to_string(),
+                    primary_type: Some("Album".to_string()),
+                    secondary_types: Vec::new(),
+                    first_release_date: Some("2008-08-19".to_string()),
+                    artist_credit: Vec::new(),
+                }),
+            }],
+        };
+        let results = recording_results(vec![recording]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].mbid, "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e");
+        assert_eq!(results[0].artist, "김범수");
+        assert_eq!(results[0].year, Some(2008));
     }
 
     #[test]
     fn normalize_keeps_alphanumerics_and_collapses_punctuation() {
         assert_eq!(normalize("Burial - Untrue [FLAC]"), "burial untrue flac");
+        assert_eq!(normalize("김범수 - 6집"), "김범수 6집");
         assert_eq!(first_token("The Machete - Untrue"), "the");
+        assert_eq!(first_token("김범수"), "김범수");
+    }
+
+    #[test]
+    fn a_korean_folder_matches_with_its_hint_even_when_the_album_title_is_latin() {
+        let file = |name: &str| SlskdFile {
+            filename: name.to_string(),
+            size: 30 * 1024 * 1024,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let mut files = Vec::new();
+        for track in 1..=15 {
+            files.push(file(&format!(
+                "music/Korea/김범수/김범수 - 2008 - 김범수 6집/1.{track:02} - 김범수 - Track {track}.flac"
+            )));
+        }
+        files[1].filename =
+            "music/Korea/김범수/김범수 - 2008 - 김범수 6집/1.02 - 김범수 - 슬픔활용법.flac"
+                .to_string();
+        let response = SlskdResponse {
+            username: "peer".to_string(),
+            files,
+        };
+        // The album title is Latin ("Kim Bum Soo"); the folder is Korean and
+        // the query that found the release was the track's Korean title.
+        let pick = pick_soulseek(
+            &[response.clone()],
+            "김범수",
+            "Kim Bum Soo",
+            Some(15),
+            Some("슬픔활용법"),
+            &[],
+        )
+        .expect("the Korean folder");
+        assert_eq!(pick.username, "peer");
+        assert_eq!(pick.files.len(), 15);
+        // Without the hint, the Latin album title alone does not name this
+        // folder, so the confidence gate still refuses it.
+        assert!(pick_soulseek(
+            &[response],
+            "김범수",
+            "Kim Bum Soo",
+            Some(15),
+            None,
+            &[]
+        )
+        .is_none());
     }
 
     #[test]
@@ -3463,7 +3839,7 @@ mod tests {
             row("James Morrison - Undiscovered (2006) mp3", 5),
             row("James Morrison - Undiscovered (2006) Flac", 1),
         ];
-        let best = pick_best_release(&rows, "James Morrison", "Undiscovered").unwrap();
+        let best = pick_best_release(&rows, "James Morrison", "Undiscovered", None).unwrap();
         assert!(best.title.to_lowercase().contains("flac"));
     }
 
@@ -3562,7 +3938,7 @@ mod tests {
                 file("Music/Artist/Album/cover.jpg", 200),
             ],
         };
-        let pick = pick_soulseek(&[response], "Artist", "Album", None).expect("a pick");
+        let pick = pick_soulseek(&[response], "Artist", "Album", None, None, &[]).expect("a pick");
         let names: Vec<&str> = pick
             .files
             .iter()
