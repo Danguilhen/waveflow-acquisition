@@ -490,13 +490,19 @@ async fn search_musicbrainz(query: &str) -> Result<Vec<MusicResult>> {
     if results.is_empty() || !strong {
         match search_recordings(&client, query).await {
             Ok(recordings) => {
+                // When the release-group search did not carry the query as an
+                // album title, its rows are the wrong records ("Sadness" for a
+                // query naming "Sadness Guide"). Put the albums the recordings
+                // point at first, then what the direct search found.
+                let mut merged = recording_results(recordings);
                 let mut seen: HashSet<String> =
-                    results.iter().map(|result| result.mbid.clone()).collect();
-                for result in recording_results(recordings) {
+                    merged.iter().map(|result| result.mbid.clone()).collect();
+                for result in results {
                     if seen.insert(result.mbid.clone()) {
-                        results.push(result);
+                        merged.push(result);
                     }
                 }
+                results = merged;
             }
             Err(error) => {
                 warn!("MusicBrainz recording search failed for {query:?}: {error}");
