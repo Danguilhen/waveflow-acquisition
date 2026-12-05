@@ -43,6 +43,84 @@ struct Config {
     soulseek_url: Option<String>,
     /// Directory ClamAV-quarantined files are moved to.
     quarantine_dir: std::path::PathBuf,
+    /// What an imported file should become: `source`, `flac`, `mp3-320` or
+    /// `opus-160`.
+    quality: String,
+    /// Whether the quality is fixed by the deployment (Nix) rather than
+    /// selectable by an administrator.
+    quality_locked: bool,
+}
+
+fn valid_quality(value: &str) -> bool {
+    matches!(value, "source" | "flac" | "mp3-320" | "opus-160")
+}
+
+const QUALITY_PROFILES: [&str; 4] = ["source", "flac", "mp3-320", "opus-160"];
+
+fn load_active_quality(config: &Config) -> String {
+    if config.quality_locked {
+        return config.quality.clone();
+    }
+    std::fs::read_to_string(config.data_dir.join("quality.json"))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| valid_quality(value))
+        .unwrap_or_else(|| config.quality.clone())
+}
+
+async fn current_quality(state: &AppState) -> String {
+    state.quality.read().await.clone()
+}
+
+async fn save_quality(state: &AppState, quality: &str) -> bool {
+    if state.config.quality_locked || !valid_quality(quality) {
+        return false;
+    }
+    *state.quality.write().await = quality.to_string();
+    let path = state.config.data_dir.join("quality.json");
+    match tokio::fs::write(&path, quality).await {
+        Ok(()) => true,
+        Err(error) => {
+            warn!("quality: could not save {}: {error}", path.display());
+            false
+        }
+    }
+}
+
+fn load_import_qualities(data_dir: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read(data_dir.join("imports.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+async fn save_import_qualities(state: &AppState, qualities: &HashMap<String, String>) {
+    let path = state.config.data_dir.join("imports.json");
+    match serde_json::to_vec_pretty(qualities) {
+        Ok(bytes) => {
+            if let Err(error) = tokio::fs::write(&path, bytes).await {
+                warn!("quality: could not save {}: {error}", path.display());
+            }
+        }
+        Err(error) => warn!("quality: could not encode imports: {error}"),
+    }
+}
+
+async fn set_import_quality(state: &AppState, key: String, quality: &str) {
+    let mut qualities = state.import_qualities.write().await;
+    qualities.insert(key, quality.to_string());
+    save_import_qualities(state, &qualities).await;
+}
+
+async fn import_quality_for(state: &AppState, key: &str) -> Option<String> {
+    state.import_qualities.read().await.get(key).cloned()
+}
+
+async fn take_import_quality(state: &AppState, key: &str) {
+    let mut qualities = state.import_qualities.write().await;
+    if qualities.remove(key).is_some() {
+        save_import_qualities(state, &qualities).await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +134,11 @@ struct AppState {
     stats: Arc<RwLock<Vec<StatSample>>>,
     /// One-minute rollups kept for seven days, across restarts.
     stats_daily: Arc<RwLock<Vec<StatSample>>>,
+    /// The active import quality, changeable by an admin when not locked.
+    quality: Arc<RwLock<String>>,
+    /// Quality chosen for a download that has not been imported yet. Keyed by
+    /// `torrent:<infohash>` or `soulseek:<user>|<remote dir>`.
+    import_qualities: Arc<RwLock<HashMap<String, String>>>,
     /// Short-lived admin decisions, keyed by a hash of the session bearer.
     identities: Arc<RwLock<HashMap<u64, (bool, std::time::Instant)>>>,
     /// Requests and their decisions, persisted under the data dir.
@@ -92,6 +175,9 @@ struct AcquireRequest {
     /// is a useful hint for matching a folder whose name differs.
     #[serde(default)]
     query: Option<String>,
+    /// The quality chosen for this request: source, flac, mp3-320 or opus-160.
+    #[serde(default)]
+    quality: Option<String>,
     /// pending | acquiring | approved | refused | notfound
     status: String,
     created_at: i64,
@@ -175,7 +261,23 @@ async fn main() -> Result<()> {
             if url.is_empty() { None } else { Some(url) }
         },
         quarantine_dir: cli.data_dir.join("quarantine"),
+        quality: if valid_quality(&cli.quality) {
+            cli.quality.clone()
+        } else {
+            warn!("unknown quality {:?}; using source", cli.quality);
+            "source".to_string()
+        },
+        quality_locked: cli.quality_locked,
     };
+
+    if cli.transcode_library {
+        if let Some(import_dir) = config.import_dir.clone() {
+            transcode_library(&config, &import_dir).await;
+        } else {
+            warn!("transcode: --transcode-library needs an import directory");
+        }
+        return Ok(());
+    }
 
     if cli.backfill_lyrics {
         if let Some(import_dir) = config.import_dir.clone() {
@@ -198,6 +300,8 @@ async fn main() -> Result<()> {
             &config.data_dir.join("stats-daily.json"),
             STATS_DAILY_RETENTION_MS,
         ))),
+        quality: Arc::new(RwLock::new(load_active_quality(&config))),
+        import_qualities: Arc::new(RwLock::new(load_import_qualities(&config.data_dir))),
         identities: Arc::new(RwLock::new(HashMap::new())),
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
@@ -231,6 +335,7 @@ async fn main() -> Result<()> {
         .route("/request", post(submit_request))
         .route("/requests", get(my_requests))
         .route("/admin/stats", get(admin_stats))
+        .route("/admin/quality", get(get_quality).post(set_quality))
         .route("/admin/requests", get(admin_requests))
         .route("/admin/requests/:id/approve", post(approve_request))
         .route("/admin/requests/:id/refuse", post(refuse_request))
@@ -294,6 +399,19 @@ struct Cli {
     /// Soulseek.
     #[arg(long, default_value = "", env = "WAVEFLOW_ACQ_SOULSEEK_URL")]
     soulseek_url: String,
+
+    /// What imported files become: source, flac, mp3-320 or opus-160.
+    #[arg(long, default_value = "source", env = "WAVEFLOW_ACQ_QUALITY")]
+    quality: String,
+
+    /// Deployment fixes the quality; the admin UI may not change it.
+    #[arg(long, default_value_t = false, env = "WAVEFLOW_ACQ_QUALITY_LOCKED")]
+    quality_locked: bool,
+
+    /// Walk the import directory once, transcode every audio file to the
+    /// configured quality, and exit.
+    #[arg(long, env = "WAVEFLOW_ACQ_TRANSCODE_LIBRARY")]
+    transcode_library: bool,
 
     /// Walk the import directory once, fetch any missing lyrics through the
     /// VPN, ask WaveFlow to scan, then exit. Used to backfill a library.
@@ -900,7 +1018,8 @@ async fn acquire(
         .map(str::trim)
         .filter(|magnet| !magnet.is_empty())
     {
-        add_torrent(&state, magnet.to_string()).await?;
+        let quality = current_quality(&state).await;
+        add_torrent(&state, magnet.to_string(), &quality).await?;
         return Ok(Json(serde_json::json!({ "ok": true })));
     }
 
@@ -909,7 +1028,7 @@ async fn acquire(
     if artist.is_empty() || title.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    match try_acquire(&state, &artist, &title, params.mbid.as_deref(), None).await? {
+    match try_acquire(&state, &artist, &title, params.mbid.as_deref(), None, None).await? {
         AcquireOutcome::Acquired => Ok(Json(serde_json::json!({ "ok": true }))),
         AcquireOutcome::NotFound => Err(StatusCode::NOT_FOUND),
     }
@@ -929,7 +1048,12 @@ async fn try_acquire(
     title: &str,
     mbid: Option<&str>,
     query: Option<&str>,
+    quality: Option<&str>,
 ) -> Result<AcquireOutcome, StatusCode> {
+    let quality = match quality {
+        Some(quality) if valid_quality(quality) => quality.to_string(),
+        _ => current_quality(state).await,
+    };
     info!("acquire: {artist} - {title}: resolving track count");
     let expectation = release_expectation(state, mbid).await;
     let expected_tracks = expectation.as_ref().map(|release| release.count);
@@ -947,7 +1071,7 @@ async fn try_acquire(
     );
     if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
-            match add_torrent(state, magnet).await {
+            match add_torrent(state, magnet, &quality).await {
                 Ok(()) => return Ok(AcquireOutcome::Acquired),
                 Err(status) => warn!(
                     "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
@@ -980,6 +1104,8 @@ async fn try_acquire(
                 pick.folder
             );
             if enqueue_soulseek(&client, &base, &pick).await {
+                let key = format!("soulseek:{}|{}", pick.username, pick.remote_dir);
+                set_import_quality(state, key, &quality).await;
                 info!("soulseek: enqueued a release into {}", pick.folder);
                 return Ok(AcquireOutcome::Acquired);
             }
@@ -990,7 +1116,6 @@ async fn try_acquire(
     Ok(AcquireOutcome::NotFound)
 }
 
-/// The track count of a release, from MusicBrainz (cached), for confidence.
 /// What a release should look like on disk: how many tracks, and their
 /// titles. The titles confirm a folder whose own album name differs.
 #[derive(Debug, Clone)]
@@ -1059,6 +1184,7 @@ fn infohash_from_magnet(magnet: &str) -> Option<String> {
 async fn add_torrent(
     state: &AppState,
     magnet: String,
+    quality: &str,
 ) -> Result<(), StatusCode> {
     let hash = infohash_from_magnet(&magnet).ok_or(StatusCode::BAD_REQUEST)?;
     let client = reqwest::Client::builder()
@@ -1105,6 +1231,12 @@ async fn add_torrent(
     }
 
     info!("acquired a release for a request");
+    set_import_quality(
+        state,
+        format!("torrent:{}", hash.to_ascii_lowercase()),
+        quality,
+    )
+    .await;
     Ok(())
 }
 
@@ -1548,6 +1680,11 @@ async fn import_once(
         // that folder — it already contains it — and scatter every album's
         // `01 - …` flat into the library.
         let downloads_root = state.config.data_dir.join("downloads");
+        let quality_key = format!("torrent:{}", torrent.info_hash.to_ascii_lowercase());
+        let default_quality = current_quality(state).await;
+        let quality = import_quality_for(state, &quality_key)
+            .await
+            .unwrap_or(default_quality);
         let mut moved = 0u32;
         for file in &details.files {
             if !file.included {
@@ -1561,18 +1698,6 @@ async fn import_once(
             if !source.exists() {
                 continue;
             }
-            // Audio passes ClamAV and ffprobe; a text sidecar passes a
-            // narrower check. Anything else stays behind and is never
-            // executed or imported.
-            let name = source.to_string_lossy();
-            let allowed = if is_lyrics_name(&name) {
-                validate_lyrics_file(&source, &state.config.quarantine_dir).await
-            } else {
-                validate_staged(&source, &state.config.quarantine_dir).await
-            };
-            if !allowed {
-                continue;
-            }
             let destination = match source.strip_prefix(&downloads_root) {
                 Ok(under_downloads) => import_dir.join(under_downloads),
                 Err(_) => {
@@ -1583,36 +1708,22 @@ async fn import_once(
                     import_dir.join(folder).join(&relative)
                 }
             };
-            if let Some(parent) = destination.parent() {
-                if let Err(error) = tokio::fs::create_dir_all(parent).await {
-                    warn!("import: mkdir {} failed: {error}", parent.display());
+            let name = source.to_string_lossy();
+            if is_lyrics_name(&name) {
+                if !validate_lyrics_file(&source, &state.config.quarantine_dir).await {
                     continue;
                 }
-            }
-            // Same filesystem by design (import dir and downloads both live
-            // under the data root), but fall back to copy+remove if not.
-            let filed = match tokio::fs::rename(&source, &destination).await {
-                Ok(()) => Ok(()),
-                Err(rename_error) => match tokio::fs::copy(&source, &destination).await {
-                    Ok(_) => {
-                        let _ = tokio::fs::remove_file(&source).await;
-                        Ok(())
-                    }
-                    Err(copy_error) => Err(format!(
-                        "rename ({rename_error}) and copy ({copy_error}) both failed"
-                    )),
-                },
-            };
-            match filed {
-                Ok(()) => {
+                if move_file(&source, &destination).await {
                     moved += 1;
-                    imported_paths.push(destination.clone());
                 }
-                Err(error) => warn!(
-                    "import: {} -> {} failed: {error}",
-                    source.display(),
-                    destination.display()
-                ),
+                continue;
+            }
+            if !validate_staged(&source, &state.config.quarantine_dir).await {
+                continue;
+            }
+            if let Some(filed) = import_audio(&source, &destination, &quality).await {
+                moved += 1;
+                imported_paths.push(filed);
             }
         }
 
@@ -1626,6 +1737,7 @@ async fn import_once(
                 ))
                 .send()
                 .await;
+            take_import_quality(state, &quality_key).await;
             imported.insert(torrent.info_hash.clone());
             moved_any = true;
             info!(
@@ -1817,9 +1929,301 @@ async fn has_audio_stream(path: &std::path::Path) -> bool {
     }
 }
 
-/// Whether a staged file may be imported. On infection or a non-audio file it
-/// is quarantined; when the scanner is unavailable it is refused and left in
-/// place, so a missing daemon blocks imports rather than letting them through.
+/// Whether an album directory already carries a cover the scanner will read.
+fn has_folder_cover(dir: &std::path::Path) -> bool {
+    const STEMS: [&str; 7] = [
+        "cover", "folder", "front", "album", "albumart", "thumb", "artwork",
+    ];
+    const EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let ext = path
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if STEMS.contains(&stem.as_str()) && EXTS.contains(&ext.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Put a `cover.jpg` beside the imported tracks when the album has none.
+/// Opus cannot carry the FLAC picture the way ffmpeg copies it, but the
+/// scanner reads a folder cover.
+async fn extract_cover(source: &std::path::Path, dest_dir: &std::path::Path) {
+    if has_folder_cover(dest_dir) {
+        return;
+    }
+    if let Err(error) = tokio::fs::create_dir_all(dest_dir).await {
+        warn!("cover: could not create {}: {error}", dest_dir.display());
+        return;
+    }
+    let dest = dest_dir.join("cover.jpg");
+    let status = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(source)
+        .args([
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "mjpeg",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+        ])
+        .arg(&dest)
+        .status()
+        .await;
+    match status {
+        Ok(status) if status.success() => {
+            if let Ok(meta) = tokio::fs::metadata(&dest).await {
+                if meta.len() == 0 {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn move_file(source: &std::path::Path, destination: &std::path::Path) -> bool {
+    if let Some(parent) = destination.parent() {
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            warn!("file: could not create {}: {error}", parent.display());
+            return false;
+        }
+    }
+    match tokio::fs::rename(source, destination).await {
+        Ok(()) => true,
+        Err(_) => {
+            if tokio::fs::copy(source, destination).await.is_err() {
+                return false;
+            }
+            let _ = tokio::fs::remove_file(source).await;
+            true
+        }
+    }
+}
+
+/// Encode `source` to `destination` in the target quality. The source is left
+/// in place; callers remove it after this succeeds.
+async fn transcode_file(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    quality: &str,
+) -> bool {
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    if let Err(error) = tokio::fs::create_dir_all(parent).await {
+        warn!("transcode: could not create {}: {error}", parent.display());
+        return false;
+    }
+    extract_cover(source, parent).await;
+
+    let tmp = parent.join(format!(".waveflow-{}.tmp", now_ms()));
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command
+        .args(["-v", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-map", "0:a:0", "-map_metadata", "0", "-vn"]);
+    match quality {
+        "opus-160" => {
+            command.args([
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "160k",
+                "-vbr",
+                "on",
+                "-compression_level",
+                "10",
+                "-f",
+                "opus",
+            ]);
+        }
+        "mp3-320" => {
+            command.args(["-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3"]);
+        }
+        _ => return false,
+    }
+    command.arg(&tmp);
+
+    let status = command.status().await;
+    if !matches!(status, Ok(status) if status.success()) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        warn!("transcode: ffmpeg failed for {}", source.display());
+        return false;
+    }
+    if !has_audio_stream(&tmp).await || !clamav_clean(&tmp).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        warn!("transcode: output invalid or infected for {}", source.display());
+        return false;
+    }
+    if let Err(error) = tokio::fs::rename(&tmp, destination).await {
+        warn!(
+            "transcode: could not place {}: {error}",
+            destination.display()
+        );
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return false;
+    }
+    true
+}
+
+/// File an audio file into the library at the requested quality. Returns the
+/// final path, or `None` when the source must be kept and retried.
+async fn import_audio(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    quality: &str,
+) -> Option<PathBuf> {
+    let source_ext = extension_of(&source.to_string_lossy());
+    let target_ext = match quality {
+        "opus-160" => Some("opus"),
+        "mp3-320" => Some("mp3"),
+        _ => None,
+    };
+    let destination = match target_ext {
+        Some(ext) => destination.with_extension(ext),
+        None => destination.to_path_buf(),
+    };
+    let already_target = match quality {
+        "source" => true,
+        "flac" => is_lossless_ext(&source_ext),
+        "opus-160" => source_ext == "opus",
+        "mp3-320" => source_ext == "mp3",
+        _ => true,
+    };
+    if already_target {
+        return move_file(source, &destination)
+            .await
+            .then_some(destination);
+    }
+    if target_ext.is_none() {
+        // A lossy source cannot become FLAC; keep it rather than upconvert.
+        return move_file(source, &destination)
+            .await
+            .then_some(destination);
+    }
+    if !transcode_file(source, &destination, quality).await {
+        return None;
+    }
+    let _ = tokio::fs::remove_file(source).await;
+    Some(destination)
+}
+
+#[derive(Debug, Serialize)]
+struct TranscodeEntry {
+    path: String,
+    before_bytes: u64,
+    after_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct TranscodeReport {
+    quality: String,
+    before_bytes: u64,
+    after_bytes: u64,
+    saved_bytes: u64,
+    entries: Vec<TranscodeEntry>,
+}
+
+/// One-off migration: transcode every audio file under `dir` to the active
+/// quality, delete the originals, and write a before/after report.
+async fn transcode_library(config: &Config, dir: &std::path::Path) {
+    let quality = load_active_quality(config);
+    if quality != "opus-160" && quality != "mp3-320" {
+        warn!(
+            "transcode: active quality is {quality:?}; nothing to do (use opus-160 or mp3-320)"
+        );
+        return;
+    }
+    let mut files = Vec::new();
+    collect_files_sync(dir, &mut files);
+    let mut report = TranscodeReport {
+        quality: quality.clone(),
+        before_bytes: 0,
+        after_bytes: 0,
+        saved_bytes: 0,
+        entries: Vec::new(),
+    };
+    for path in files {
+        let name = path.to_string_lossy();
+        if !is_audio_name(&name) || is_forbidden_name(&name) {
+            continue;
+        }
+        if extension_of(&name) == "opus" && quality == "opus-160" {
+            continue;
+        }
+        let target = path.with_extension(match quality.as_str() {
+            "opus-160" => "opus",
+            "mp3-320" => "mp3",
+            _ => continue,
+        });
+        if target.exists() {
+            info!("transcode: {} already exists; leaving the source", target.display());
+            continue;
+        }
+        let before = match path.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => continue,
+        };
+        if !transcode_file(&path, &target, &quality).await {
+            warn!("transcode: kept {} after a failure", path.display());
+            continue;
+        }
+        let after = target.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let _ = tokio::fs::remove_file(&path).await;
+        report.before_bytes += before;
+        report.after_bytes += after;
+        report.saved_bytes += before.saturating_sub(after);
+        report.entries.push(TranscodeEntry {
+            path: target.to_string_lossy().to_string(),
+            before_bytes: before,
+            after_bytes: after,
+        });
+        info!(
+            "transcode: {} -> {} ({} -> {} bytes)",
+            path.display(),
+            target.display(),
+            before,
+            after
+        );
+    }
+    let report_path = config.data_dir.join("transcode-report.json");
+    match serde_json::to_vec_pretty(&report) {
+        Ok(bytes) => {
+            if let Err(error) = tokio::fs::write(&report_path, bytes).await {
+                warn!("transcode: could not write {}: {error}", report_path.display());
+            }
+        }
+        Err(error) => warn!("transcode: could not encode report: {error}"),
+    }
+    info!(
+        "transcode: {} file(s), {} -> {} bytes, saved {} bytes",
+        report.entries.len(),
+        report.before_bytes,
+        report.after_bytes,
+        report.saved_bytes
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    trigger_scan(&client, config).await;
+}
 async fn validate_staged(source: &std::path::Path, quarantine: &std::path::Path) -> bool {
     let name = source.to_string_lossy().to_string();
     if !is_audio_name(&name) || is_forbidden_name(&name) {
@@ -2330,6 +2734,9 @@ struct SlskdDownloadRequest {
 struct SoulseekPick {
     username: String,
     folder: String,
+    /// The remote directory the files share, used to match the later transfer
+    /// back to the quality chosen for this request.
+    remote_dir: String,
     files: Vec<(String, u64)>,
 }
 
@@ -2561,6 +2968,7 @@ fn pick_soulseek(
             let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
+                remote_dir: dir.clone(),
                 files: picked
                     .iter()
                     .map(|f| (f.filename.clone(), f.size))
@@ -2773,6 +3181,11 @@ async fn import_soulseek(
             let mut local = Vec::new();
             collect_files_sync(&downloads_root, &mut local);
 
+            let quality_key = format!("soulseek:{}|{}", user.username, directory.directory);
+            let default_quality = current_quality(state).await;
+            let quality = import_quality_for(state, &quality_key)
+                .await
+                .unwrap_or(default_quality);
             let mut moved = 0u32;
             for path in local {
                 let name = path
@@ -2782,37 +3195,27 @@ async fn import_soulseek(
                 if !wanted.contains(&name.to_ascii_lowercase()) {
                     continue;
                 }
-                let is_lyrics = is_lyrics_name(&name);
-                let allowed = if is_lyrics {
-                    validate_lyrics_file(&path, &state.config.quarantine_dir).await
-                } else {
-                    validate_staged(&path, &state.config.quarantine_dir).await
-                };
-                if !allowed {
+                let destination = import_dir.join(&folder).join(&name);
+                if is_lyrics_name(&name) {
+                    if !validate_lyrics_file(&path, &state.config.quarantine_dir).await {
+                        continue;
+                    }
+                    if move_file(&path, &destination).await {
+                        moved += 1;
+                    }
                     continue;
                 }
-                let destination = import_dir.join(&folder).join(&name);
-                if let Some(parent) = destination.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                if !validate_staged(&path, &state.config.quarantine_dir).await {
+                    continue;
                 }
-                let filed = match tokio::fs::rename(&path, &destination).await {
-                    Ok(()) => true,
-                    Err(_) => {
-                        tokio::fs::copy(&path, &destination).await.is_ok() && {
-                            let _ = tokio::fs::remove_file(&path).await;
-                            true
-                        }
-                    }
-                };
-                if filed {
+                if let Some(filed) = import_audio(&path, &destination, &quality).await {
                     moved += 1;
-                    if !is_lyrics {
-                        imported_paths.push(destination.clone());
-                    }
+                    imported_paths.push(filed);
                 }
             }
 
             if moved > 0 {
+                take_import_quality(state, &quality_key).await;
                 moved_any = true;
                 info!("soulseek: imported {moved} file(s) into {folder}");
             }
@@ -2972,6 +3375,8 @@ struct SubmitRequest {
     user: Option<String>,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
 }
 
 /// POST /request — anyone signed in. Admins acquire in the background;
@@ -2998,6 +3403,7 @@ async fn submit_request(
             mbid: body.mbid.clone(),
             user: user.clone(),
             query: body.query.clone(),
+            quality: body.quality.clone(),
             status: "acquiring".to_string(),
             created_at: now_ms(),
             decided_by: user,
@@ -3019,8 +3425,9 @@ async fn submit_request(
         let background = state.clone();
         let id = request.id.clone();
         let query = body.query;
+        let quality = body.quality;
         tokio::spawn(async move {
-            acquire_in_background(background, id, artist, title, body.mbid, query).await;
+            acquire_in_background(background, id, artist, title, body.mbid, query, quality).await;
         });
         return Ok(Json(serde_json::json!({
             "status": "acquiring",
@@ -3036,6 +3443,7 @@ async fn submit_request(
         mbid: body.mbid,
         user: body.user,
         query: body.query,
+        quality: body.quality,
         status: "pending".to_string(),
         created_at: now_ms(),
         decided_by: None,
@@ -3066,6 +3474,7 @@ async fn acquire_in_background(
     title: String,
     mbid: Option<String>,
     query: Option<String>,
+    quality: Option<String>,
 ) {
     // A resume may have read the request before another task finished it.
     // Only an `acquiring` request still needs the search.
@@ -3080,7 +3489,16 @@ async fn acquire_in_background(
             return;
         }
     }
-    match try_acquire(&state, &artist, &title, mbid.as_deref(), query.as_deref()).await {
+    match try_acquire(
+        &state,
+        &artist,
+        &title,
+        mbid.as_deref(),
+        query.as_deref(),
+        quality.as_deref(),
+    )
+    .await
+    {
         Ok(AcquireOutcome::Acquired) => {
             set_request_status(&state, &id, "approved").await;
             info!("request acquired: {artist} - {title}");
@@ -3107,7 +3525,7 @@ async fn set_request_status(state: &AppState, id: &str, status: &str) {
 /// Re-run any acquisition a restart interrupted. `acquiring` is the only
 /// status that means "accepted but not yet decided".
 async fn resume_acquiring(state: Arc<AppState>) {
-    let pending: Vec<(String, String, String, Option<String>, Option<String>)> = {
+    let pending: Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> = {
         let requests = state.requests.read().await;
         requests
             .iter()
@@ -3119,15 +3537,57 @@ async fn resume_acquiring(state: Arc<AppState>) {
                     request.title.clone(),
                     request.mbid.clone(),
                     request.query.clone(),
+                    request.quality.clone(),
                 )
             })
             .collect()
     };
-    for (id, artist, title, mbid, query) in pending {
+    for (id, artist, title, mbid, query, quality) in pending {
         info!("resuming acquisition: {artist} - {title}");
         let state = state.clone();
-        tokio::spawn(acquire_in_background(state, id, artist, title, mbid, query));
+        tokio::spawn(acquire_in_background(
+            state, id, artist, title, mbid, query, quality,
+        ));
     }
+}
+
+/// GET /admin/quality — the declared and active import quality.
+async fn get_quality(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    Ok(Json(serde_json::json!({
+        "declared": state.config.quality,
+        "active": current_quality(&state).await,
+        "locked": state.config.quality_locked,
+        "profiles": QUALITY_PROFILES,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct QualityBody {
+    quality: String,
+}
+
+/// POST /admin/quality — change the active quality when the deployment allows
+/// it. A Nix-managed host is locked and answers 403.
+async fn set_quality(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<QualityBody>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_admin(&state, &headers).await?;
+    if state.config.quality_locked {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !valid_quality(&body.quality) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !save_quality(&state, &body.quality).await {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(Json(serde_json::json!({ "active": body.quality })))
 }
 
 /// GET /admin/stats?range=5m|30m|1h|6h|24h — the dashboard's live series.
@@ -3225,7 +3685,7 @@ async fn approve_request(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_admin(&state, &headers).await?;
-    let (artist, title, mbid, status, query) = {
+    let (artist, title, mbid, status, query, quality) = {
         let requests = state.requests.read().await;
         let request = requests
             .iter()
@@ -3237,6 +3697,7 @@ async fn approve_request(
             request.mbid.clone(),
             request.status.clone(),
             request.query.clone(),
+            request.quality.clone(),
         )
     };
     // A second click, or a request a previous start already resumed, must not
@@ -3255,7 +3716,16 @@ async fn approve_request(
     let background = state.clone();
     let background_id = id.clone();
     tokio::spawn(async move {
-        acquire_in_background(background, background_id, artist, title, mbid, query).await;
+        acquire_in_background(
+            background,
+            background_id,
+            artist,
+            title,
+            mbid,
+            query,
+            quality,
+        )
+        .await;
     });
     Ok(Json(serde_json::json!({ "status": "acquiring" })))
 }
