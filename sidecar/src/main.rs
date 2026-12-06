@@ -1482,7 +1482,11 @@ fn first_token(value: &str) -> String {
 /// GET /torrents — list torrents from rqbit.
 async fn list_torrents(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    // The download list names everything in flight; it is administration's,
+    // not a public catalogue.
+    require_admin(&state, &headers).await?;
     let client = reqwest::Client::new();
     let url = format!("{}/torrents", state.config.rqbit_url);
 
