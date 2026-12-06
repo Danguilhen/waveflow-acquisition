@@ -140,7 +140,7 @@ struct AppState {
     /// `torrent:<infohash>` or `soulseek:<user>|<remote dir>`.
     import_qualities: Arc<RwLock<HashMap<String, String>>>,
     /// Short-lived admin decisions, keyed by a hash of the session bearer.
-    identities: Arc<RwLock<HashMap<u64, (bool, std::time::Instant)>>>,
+    identities: Arc<RwLock<HashMap<u64, (Identity, std::time::Instant)>>>,
     /// Requests and their decisions, persisted under the data dir.
     requests: Arc<RwLock<Vec<AcquireRequest>>>,
 }
@@ -3252,8 +3252,19 @@ fn last_segment(directory: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The WaveFlow session bearer decides who may do what. The sidecar asks the
-/// library server: an admin credential can list users, a normal one cannot.
+/// library server who the credential belongs to and whether it carries
+/// administrative authority; nothing the browser sends names the caller.
+#[derive(Debug, Clone)]
 struct Identity {
+    username: String,
+    admin: bool,
+}
+
+/// What `GET /api/v2/account` answers for the bearer.
+#[derive(Deserialize)]
+struct AccountResponse {
+    username: String,
+    #[serde(default)]
     admin: bool,
 }
 
@@ -3281,9 +3292,9 @@ async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, Sta
     let key = token_key(token);
     {
         let cache = state.identities.read().await;
-        if let Some((admin, at)) = cache.get(&key) {
+        if let Some((identity, at)) = cache.get(&key) {
             if at.elapsed() < IDENTITY_TTL {
-                return Ok(Identity { admin: *admin });
+                return Ok(identity.clone());
             }
         }
     }
@@ -3293,7 +3304,7 @@ async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, Sta
         .build()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let url = format!(
-        "{}/api/v2/admin/users",
+        "{}/api/v2/account",
         state.config.waveflow_url.trim_end_matches('/')
     );
     let response = match client.get(&url).bearer_auth(token).send().await {
@@ -3307,18 +3318,27 @@ async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, Sta
             return Err(StatusCode::BAD_GATEWAY);
         }
     };
-    let admin = match response.status().as_u16() {
-        200 => true,
-        403 => false,
+    let identity = match response.status().as_u16() {
+        200 => match response.json::<AccountResponse>().await {
+            Ok(account) => Identity {
+                username: account.username,
+                admin: account.admin,
+            },
+            Err(error) => {
+                warn!("identify: WaveFlow sent an unreadable account: {error}");
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+        },
         401 => return Err(StatusCode::UNAUTHORIZED),
+        403 => return Err(StatusCode::FORBIDDEN),
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
     {
         let mut cache = state.identities.write().await;
         cache.retain(|_, (_, at)| at.elapsed() < IDENTITY_TTL);
-        cache.insert(key, (admin, std::time::Instant::now()));
+        cache.insert(key, (identity.clone(), std::time::Instant::now()));
     }
-    Ok(Identity { admin })
+    Ok(identity)
 }
 
 async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -3372,8 +3392,6 @@ struct SubmitRequest {
     #[serde(default)]
     mbid: Option<String>,
     #[serde(default)]
-    user: Option<String>,
-    #[serde(default)]
     query: Option<String>,
     #[serde(default)]
     quality: Option<String>,
@@ -3394,7 +3412,9 @@ async fn submit_request(
     }
 
     if identity.admin {
-        let user = body.user;
+        // The caller is the requester, and the administrator who acquired it
+        // without a second decision.
+        let user = Some(identity.username.clone());
         let request = AcquireRequest {
             id: new_request_id(),
             artist: artist.clone(),
@@ -3441,7 +3461,7 @@ async fn submit_request(
         title,
         year: body.year,
         mbid: body.mbid,
-        user: body.user,
+        user: Some(identity.username),
         query: body.query,
         quality: body.quality,
         status: "pending".to_string(),
@@ -3626,45 +3646,27 @@ struct StatsParams {
     range: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct MyRequestsParams {
-    #[serde(default)]
-    user: Option<String>,
-}
-
-/// GET /requests?user= — the signed-in listener's own requests, so a card can
-/// keep saying "awaiting approval" or "approved" after a reload. Any valid
-/// session may ask; only the matching rows are returned. Only decisions and
-/// statuses are exposed, never another account's library or credentials.
+/// GET /requests — the signed-in listener's own requests, so a card can keep
+/// saying "awaiting approval" or "approved" after a reload. The bearer names
+/// the account; a caller cannot ask for another one, and the administrator's
+/// whole-queue view is the `/admin/requests` route behind `require_admin`.
 async fn my_requests(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(params): Query<MyRequestsParams>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let identity = identify(&state, &headers).await?;
     let requests = state.requests.read().await;
-    let user = params
-        .user
-        .as_deref()
-        .map(str::trim)
-        .filter(|user| !user.is_empty());
-    let list: Vec<AcquireRequest> = match user {
-        Some(user) => requests
-            .iter()
-            .filter(|request| {
-                request
-                    .user
-                    .as_deref()
-                    .map(|name| name.eq_ignore_ascii_case(user))
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect(),
-        // An administrator without a name sees the whole queue, as on the
-        // dashboard; anyone else sees nothing rather than everything.
-        None if identity.admin => requests.clone(),
-        None => Vec::new(),
-    };
+    let list: Vec<AcquireRequest> = requests
+        .iter()
+        .filter(|request| {
+            request
+                .user
+                .as_deref()
+                .map(|name| name.eq_ignore_ascii_case(&identity.username))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
     Ok(Json(serde_json::json!({ "requests": list })))
 }
 
