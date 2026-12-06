@@ -16,8 +16,8 @@ use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -123,6 +123,59 @@ async fn take_import_quality(state: &AppState, key: &str) {
     }
 }
 
+/// A fixed-window request counter, keyed by account or client address. It
+/// lives in memory: a restart clears the windows, which is what a limiter's
+/// state is worth.
+#[derive(Debug, Default)]
+struct RateLimiter {
+    windows: HashMap<String, RateWindow>,
+}
+
+#[derive(Debug)]
+struct RateWindow {
+    started: Instant,
+    count: u32,
+}
+
+impl RateLimiter {
+    fn allow(&mut self, key: &str, limit: u32, window: Duration) -> bool {
+        let now = Instant::now();
+        // Keep the map bounded by dropping windows that have expired. The
+        // threshold is generous: one key per account or address in a minute.
+        if self.windows.len() > 1024 {
+            self.windows
+                .retain(|_, entry| now.duration_since(entry.started) < window);
+        }
+        match self.windows.get_mut(key) {
+            Some(entry) if now.duration_since(entry.started) < window => {
+                if entry.count >= limit {
+                    false
+                } else {
+                    entry.count += 1;
+                    true
+                }
+            }
+            Some(entry) => {
+                *entry = RateWindow {
+                    started: now,
+                    count: 1,
+                };
+                true
+            }
+            None => {
+                self.windows.insert(
+                    key.to_owned(),
+                    RateWindow {
+                        started: now,
+                        count: 1,
+                    },
+                );
+                true
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AppState {
     config: Config,
@@ -141,6 +194,8 @@ struct AppState {
     import_qualities: Arc<RwLock<HashMap<String, String>>>,
     /// Short-lived admin decisions, keyed by a hash of the session bearer.
     identities: Arc<RwLock<HashMap<u64, (Identity, std::time::Instant)>>>,
+    /// Metadata request windows, keyed by account or client address.
+    rate: Arc<Mutex<RateLimiter>>,
     /// Requests and their decisions, persisted under the data dir.
     requests: Arc<RwLock<Vec<AcquireRequest>>>,
 }
@@ -303,6 +358,7 @@ async fn main() -> Result<()> {
         quality: Arc::new(RwLock::new(load_active_quality(&config))),
         import_qualities: Arc::new(RwLock::new(load_import_qualities(&config.data_dir))),
         identities: Arc::new(RwLock::new(HashMap::new())),
+        rate: Arc::new(Mutex::new(RateLimiter::default())),
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
@@ -423,18 +479,33 @@ struct Cli {
 /// GET /search?q= — resolve a query to MusicBrainz release groups.
 async fn search(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<SearchParams>,
-) -> Json<Vec<MusicResult>> {
+) -> Result<Json<Vec<MusicResult>>, StatusCode> {
+    let identity = identify(&state, &headers).await?;
+    if !allow_request(
+        &state,
+        format!("search:{}", identity.username),
+        SEARCH_RATE_LIMIT,
+    )
+    .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
     let q = params.q.trim().to_string();
     if q.is_empty() {
-        return Json(Vec::new());
+        return Ok(Json(Vec::new()));
+    }
+    if q.chars().count() > MAX_SEARCH_CHARS {
+        return Err(StatusCode::BAD_REQUEST);
     }
 
     // Check the in-memory cache first.
     {
         let cache = state.searches.read().await;
         if let Some(results) = cache.get(&q) {
-            return Json(results.clone());
+            return Ok(Json(results.clone()));
         }
     }
 
@@ -445,28 +516,38 @@ async fn search(
             // found": do not remember it as an empty answer. The next search
             // must be allowed to ask again.
             warn!("MusicBrainz search failed for {q:?}: {err}");
-            return Json(Vec::new());
+            return Ok(Json(Vec::new()));
         }
     };
 
     // Successful answers are cached; successful empty answers are not, so a
     // query that MusicBrainz had not indexed yet is retried next time.
     if !results.is_empty() {
-        state
-            .searches
-            .write()
-            .await
-            .insert(q.clone(), results.clone());
+        let mut cache = state.searches.write().await;
+        insert_capped(&mut cache, q.clone(), results.clone(), SEARCH_CACHE_MAX);
     }
-    Json(results)
+    Ok(Json(results))
 }
 
 /// GET /cover?mbid= — proxy a release group's front cover, so the browser only
 /// ever talks to WaveFlow's own origin (the fetch to Cover Art Archive rides
 /// the sidecar's tunnel).
 async fn cover(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<CoverParams>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    // An `<img>` cannot send the bearer, so covers are limited per address
+    // rather than per account. Nginx writes `X-Real-IP` from the connection.
+    if !allow_request(
+        &state,
+        format!("cover:{}", client_ip(&headers)),
+        COVER_RATE_LIMIT,
+    )
+    .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     if !is_valid_mbid(&params.mbid) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -888,8 +969,20 @@ struct MbTrack {
 /// GET /release?mbid= — a release group's metadata and tracklist.
 async fn release(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<ReleaseParams>,
 ) -> Result<Json<ReleaseDetail>, StatusCode> {
+    let identity = identify(&state, &headers).await?;
+    if !allow_request(
+        &state,
+        format!("release:{}", identity.username),
+        RELEASE_RATE_LIMIT,
+    )
+    .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
     if !is_valid_mbid(&params.mbid) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -903,11 +996,10 @@ async fn release(
             warn!("release {} failed: {error}", params.mbid);
             StatusCode::BAD_GATEWAY
         })?;
-    state
-        .releases
-        .write()
-        .await
-        .insert(params.mbid.clone(), detail.clone());
+    {
+        let mut cache = state.releases.write().await;
+        insert_capped(&mut cache, params.mbid.clone(), detail.clone(), RELEASE_CACHE_MAX);
+    }
     Ok(Json(detail))
 }
 
@@ -3271,6 +3363,20 @@ struct AccountResponse {
 /// How long an admin decision is trusted before asking WaveFlow again.
 const IDENTITY_TTL: Duration = Duration::from_secs(30);
 
+/// Metadata request limits: enough for a person searching and opening a few
+/// releases in a minute, low enough that one credential cannot drive the
+/// indexers. Covers are images, so they get a wider allowance.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const SEARCH_RATE_LIMIT: u32 = 30;
+const RELEASE_RATE_LIMIT: u32 = 30;
+const COVER_RATE_LIMIT: u32 = 240;
+/// Successful answers kept in memory; the caches are a courtesy, not a store.
+const SEARCH_CACHE_MAX: usize = 256;
+const RELEASE_CACHE_MAX: usize = 512;
+/// Longest query MusicBrainz is asked; a novel pasted into the box is not a
+/// search, and it would only burn the upstream budget.
+const MAX_SEARCH_CHARS: usize = 200;
+
 fn token_key(token: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     token.hash(&mut hasher);
@@ -3347,6 +3453,42 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Stat
     } else {
         Err(StatusCode::FORBIDDEN)
     }
+}
+
+/// Counts one request against `key`, or refuses it. The key names the account
+/// for metadata calls and the client address for covers, which cannot carry a
+/// bearer through an `<img>`.
+async fn allow_request(state: &AppState, key: String, limit: u32) -> bool {
+    state.rate.lock().await.allow(&key, limit, RATE_WINDOW)
+}
+
+/// The address nginx names for the browser. It writes `X-Real-IP` from
+/// `$remote_addr`, so it cannot be chosen by the caller; the first
+/// `X-Forwarded-For` entry is the fallback, and `local` is what a direct
+/// loopback request looks like.
+fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-real-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(',').next().unwrap_or(value).trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("local")
+        .to_owned()
+}
+
+/// Inserts into a cache without letting it grow past `max`. The entry dropped
+/// is arbitrary; the next search or release asks again.
+fn insert_capped<K, V>(map: &mut HashMap<K, V>, key: K, value: V, max: usize)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if map.len() >= max && !map.contains_key(&key) {
+        if let Some(old) = map.keys().next().cloned() {
+            map.remove(&old);
+        }
+    }
+    map.insert(key, value);
 }
 
 fn now_ms() -> i64 {
