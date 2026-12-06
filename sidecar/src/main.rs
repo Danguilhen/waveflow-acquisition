@@ -4291,6 +4291,7 @@ async fn stats_loop(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     fn row(title: &str, seeds: u64) -> TorrentResult {
         TorrentResult {
@@ -4572,5 +4573,67 @@ mod tests {
         assert!(names.iter().any(|name| name.ends_with("01 First.lrc")));
         assert!(names.iter().any(|name| name.ends_with("02 Second.lrc")));
         assert!(!names.iter().any(|name| name.ends_with("notes.lrc")));
+    }
+
+    #[test]
+    fn rate_limiter_allows_the_limit_and_then_refuses() {
+        let mut limiter = RateLimiter::default();
+        assert!(limiter.allow("search:alice", 2, RATE_WINDOW));
+        assert!(limiter.allow("search:alice", 2, RATE_WINDOW));
+        assert!(!limiter.allow("search:alice", 2, RATE_WINDOW));
+        // Another key has its own window.
+        assert!(limiter.allow("search:bob", 2, RATE_WINDOW));
+    }
+
+    #[test]
+    fn rate_limiter_starts_a_new_window() {
+        let window = Duration::from_millis(1);
+        let mut limiter = RateLimiter::default();
+        assert!(limiter.allow("cover:local", 1, window));
+        assert!(!limiter.allow("cover:local", 1, window));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(limiter.allow("cover:local", 1, window));
+    }
+
+    #[test]
+    fn insert_capped_keeps_the_map_bounded() {
+        let mut map = HashMap::new();
+        insert_capped(&mut map, "a", 1, 2);
+        insert_capped(&mut map, "b", 2, 2);
+        insert_capped(&mut map, "c", 3, 2);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("c"));
+    }
+
+    #[test]
+    fn client_ip_prefers_the_header_nginx_writes() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(client_ip(&headers), "local");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
+        );
+        assert_eq!(client_ip(&headers), "203.0.113.9");
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(client_ip(&headers), "198.51.100.7");
+    }
+
+    #[test]
+    fn account_response_reads_the_username_and_authority() {
+        let account: AccountResponse =
+            serde_json::from_str(r#"{"username":"alice","admin":true}"#).unwrap();
+        assert_eq!(account.username, "alice");
+        assert!(account.admin);
+
+        let ordinary: AccountResponse =
+            serde_json::from_str(r#"{"username":"bob"}"#).unwrap();
+        assert!(!ordinary.admin);
+    }
+
+    #[test]
+    fn an_mbid_is_thirty_six_hex_or_hyphen_characters() {
+        assert!(is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4e"));
+        assert!(!is_valid_mbid("../../etc/passwd"));
+        assert!(!is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4"));
     }
 }
