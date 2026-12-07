@@ -1240,7 +1240,7 @@ async fn try_acquire(
                 pick.folder
             );
             if enqueue_soulseek(&client, &base, &pick).await {
-                let key = format!("soulseek:{}|{}", pick.username, pick.remote_dir);
+                let key = soulseek_key(&pick.username, &pick.remote_dir);
                 set_import_quality(state, key.clone(), &quality).await;
                 info!("soulseek: enqueued a release into {}", pick.folder);
                 return Ok(AcquireOutcome::Acquired(key));
@@ -2902,6 +2902,13 @@ fn path_escape(value: &str) -> String {
     urlencoding(value).replace('+', "%20")
 }
 
+/// The key a Soulseek job is tracked under. slskd reports its directory with
+/// backslashes; the acquisition pick may have normalized them, so both sides
+/// go through this one spelling.
+fn soulseek_key(username: &str, directory: &str) -> String {
+    format!("soulseek:{username}|{}", directory.replace('\\', "/"))
+}
+
 /// Run a slskd search and return its responses (empty on any failure).
 async fn soulseek_search(
     client: &reqwest::Client,
@@ -3339,7 +3346,7 @@ async fn import_soulseek(
             let mut local = Vec::new();
             collect_files_sync(&downloads_root, &mut local);
 
-            let quality_key = format!("soulseek:{}|{}", user.username, directory.directory);
+            let quality_key = soulseek_key(&user.username, &directory.directory);
             let job = state.worker_jobs.read().await.get(&quality_key).cloned();
             let destination_root = job
                 .as_ref()
@@ -4969,5 +4976,13 @@ mod tests {
         assert!(is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4e"));
         assert!(!is_valid_mbid("../../etc/passwd"));
         assert!(!is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4"));
+    }
+
+    #[test]
+    fn soulseek_keys_normalize_the_directory_separator() {
+        assert_eq!(
+            soulseek_key("Sugar33", "@@jcbld\\slsk music\\Techno\\Burial"),
+            soulseek_key("Sugar33", "@@jcbld/slsk music/Techno/Burial")
+        );
     }
 }
