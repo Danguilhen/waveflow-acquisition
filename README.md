@@ -44,7 +44,7 @@ interlock.waveflow-acquisition = {
   enable = true;
   dataDir = "/data/waveflow-acquisition";
   # The token WaveFlow uses for search and for the worker handshake:
-  waveflowTokenFile = config.interlock.sops.secret."waveflow/acquisition-worker-token".result.path;
+  workerTokenFile = config.interlock.sops.secret."waveflow/acquisition-worker-token".result.path;
   # WireGuard settings (required when using the tunnel):
   wireguardPrivateKeyFile = config.interlock.sops.secret."waveflow-acquisition/wireguard-private-key".result.path;
   wireguardPublicKey = "...";
