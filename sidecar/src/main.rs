@@ -1208,12 +1208,7 @@ async fn try_acquire(
     if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
             match add_torrent(state, magnet, &quality).await {
-                Ok(hash) => {
-                    return Ok(AcquireOutcome::Acquired(format!(
-                        "torrent:{}",
-                        hash.to_ascii_lowercase()
-                    )))
-                }
+                Ok(key) => return Ok(AcquireOutcome::Acquired(key)),
                 Err(status) => warn!(
                     "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
                 ),
