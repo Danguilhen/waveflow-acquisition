@@ -49,6 +49,13 @@ struct Config {
     /// Whether the quality is fixed by the deployment (Nix) rather than
     /// selectable by an administrator.
     quality_locked: bool,
+    /// The token the server uses to call this worker, and this worker uses to
+    /// claim and report jobs. Absent, the worker loop does not start.
+    worker_token: Option<String>,
+    /// How the server's queue names this worker.
+    worker_id: String,
+    /// How often the worker asks the server for an approved job.
+    worker_poll_interval_secs: u64,
 }
 
 fn valid_quality(value: &str) -> bool {
@@ -196,8 +203,19 @@ struct AppState {
     identities: Arc<RwLock<HashMap<u64, (Identity, std::time::Instant)>>>,
     /// Metadata request windows, keyed by account or client address.
     rate: Arc<Mutex<RateLimiter>>,
+    /// Server jobs whose download is in flight, keyed by
+    /// `torrent:<infohash>` or `soulseek:<user>|<directory>`.
+    worker_jobs: Arc<RwLock<HashMap<String, WorkerJob>>>,
     /// Requests and their decisions, persisted under the data dir.
     requests: Arc<RwLock<Vec<AcquireRequest>>>,
+}
+
+/// One approved server request this worker has enqueued. The key is what the
+/// importer will see; the server id is what completion is reported against.
+#[derive(Debug, Clone)]
+struct WorkerJob {
+    server_id: String,
+    library_root: PathBuf,
 }
 
 /// One dashboard sample: bytes/second over the tunnel, and queue depth.
@@ -303,6 +321,19 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let worker_token = match cli.worker_token_file.as_ref() {
+        Some(path) => {
+            let token = tokio::fs::read_to_string(path)
+                .await
+                .with_context(|| format!("could not read worker token {}", path.display()))?;
+            let token = token.trim().to_owned();
+            if token.is_empty() {
+                anyhow::bail!("worker token file {} is empty", path.display());
+            }
+            Some(token)
+        }
+        None => None,
+    };
     let config = Config {
         listen: cli.listen.clone(),
         rqbit_url: cli.rqbit_url.clone(),
@@ -323,6 +354,9 @@ async fn main() -> Result<()> {
             "source".to_string()
         },
         quality_locked: cli.quality_locked,
+        worker_token,
+        worker_id: cli.worker_id.clone(),
+        worker_poll_interval_secs: cli.worker_poll_interval_secs,
     };
 
     if cli.transcode_library {
@@ -359,6 +393,7 @@ async fn main() -> Result<()> {
         import_qualities: Arc::new(RwLock::new(load_import_qualities(&config.data_dir))),
         identities: Arc::new(RwLock::new(HashMap::new())),
         rate: Arc::new(Mutex::new(RateLimiter::default())),
+        worker_jobs: Arc::new(RwLock::new(HashMap::new())),
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
@@ -382,6 +417,15 @@ async fn main() -> Result<()> {
         );
         let import_state = state.clone();
         tokio::spawn(async move { import_loop(import_state).await });
+    }
+
+    if config.worker_token.is_some() {
+        info!(
+            "worker mode: claiming jobs from {} as {}",
+            config.waveflow_url, config.worker_id
+        );
+        let worker_state = Arc::new(state.clone());
+        tokio::spawn(async move { worker_loop(worker_state).await });
     }
 
     let app = Router::new()
@@ -473,6 +517,17 @@ struct Cli {
     /// VPN, ask WaveFlow to scan, then exit. Used to backfill a library.
     #[arg(long, env = "WAVEFLOW_ACQ_BACKFILL_LYRICS")]
     backfill_lyrics: bool,
+
+    /// File with the worker token shared with the WaveFlow server. Without it
+    /// the sidecar still serves its older HTTP API, but claims no jobs.
+    #[arg(long, env = "WAVEFLOW_ACQ_WORKER_TOKEN_FILE")]
+    worker_token_file: Option<std::path::PathBuf>,
+
+    #[arg(long, default_value = "waveflow-acquisition", env = "WAVEFLOW_ACQ_WORKER_ID")]
+    worker_id: String,
+
+    #[arg(long = "worker-poll-interval", default_value_t = 10, env = "WAVEFLOW_ACQ_WORKER_POLL_INTERVAL")]
+    worker_poll_interval_secs: u64,
 }
 
 /// GET / — the local ask UI.
@@ -482,15 +537,20 @@ async fn search(
     headers: HeaderMap,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<Vec<MusicResult>>, StatusCode> {
-    let identity = identify(&state, &headers).await?;
-    if !allow_request(
-        &state,
-        format!("search:{}", identity.username),
-        SEARCH_RATE_LIMIT,
-    )
-    .await
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+    // The server calls this with the worker token; a person's browser calls
+    // it with a session. The worker token is not a user and is not charged to
+    // one account's window.
+    if !worker_authorized(&state.config, &headers) {
+        let identity = identify(&state, &headers).await?;
+        if !allow_request(
+            &state,
+            format!("search:{}", identity.username),
+            SEARCH_RATE_LIMIT,
+        )
+        .await
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
     }
 
     let q = params.q.trim().to_string();
@@ -972,15 +1032,17 @@ async fn release(
     headers: HeaderMap,
     Query(params): Query<ReleaseParams>,
 ) -> Result<Json<ReleaseDetail>, StatusCode> {
-    let identity = identify(&state, &headers).await?;
-    if !allow_request(
-        &state,
-        format!("release:{}", identity.username),
-        RELEASE_RATE_LIMIT,
-    )
-    .await
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+    if !worker_authorized(&state.config, &headers) {
+        let identity = identify(&state, &headers).await?;
+        if !allow_request(
+            &state,
+            format!("release:{}", identity.username),
+            RELEASE_RATE_LIMIT,
+        )
+        .await
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
     }
 
     if !is_valid_mbid(&params.mbid) {
@@ -1111,7 +1173,7 @@ async fn acquire(
         .filter(|magnet| !magnet.is_empty())
     {
         let quality = current_quality(&state).await;
-        add_torrent(&state, magnet.to_string(), &quality).await?;
+        let _ = add_torrent(&state, magnet.to_string(), &quality).await?;
         return Ok(Json(serde_json::json!({ "ok": true })));
     }
 
@@ -1121,14 +1183,16 @@ async fn acquire(
         return Err(StatusCode::BAD_REQUEST);
     }
     match try_acquire(&state, &artist, &title, params.mbid.as_deref(), None, None).await? {
-        AcquireOutcome::Acquired => Ok(Json(serde_json::json!({ "ok": true }))),
+        AcquireOutcome::Acquired(_) => Ok(Json(serde_json::json!({ "ok": true }))),
         AcquireOutcome::NotFound => Err(StatusCode::NOT_FOUND),
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AcquireOutcome {
-    Acquired,
+    /// The provider key the importer will see: `torrent:<infohash>` or
+    /// `soulseek:<user>|<directory>`.
+    Acquired(String),
     NotFound,
 }
 
@@ -1164,7 +1228,12 @@ async fn try_acquire(
     if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
             match add_torrent(state, magnet, &quality).await {
-                Ok(()) => return Ok(AcquireOutcome::Acquired),
+                Ok(hash) => {
+                    return Ok(AcquireOutcome::Acquired(format!(
+                        "torrent:{}",
+                        hash.to_ascii_lowercase()
+                    )))
+                }
                 Err(status) => warn!(
                     "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
                 ),
@@ -1197,9 +1266,9 @@ async fn try_acquire(
             );
             if enqueue_soulseek(&client, &base, &pick).await {
                 let key = format!("soulseek:{}|{}", pick.username, pick.remote_dir);
-                set_import_quality(state, key, &quality).await;
+                set_import_quality(state, key.clone(), &quality).await;
                 info!("soulseek: enqueued a release into {}", pick.folder);
-                return Ok(AcquireOutcome::Acquired);
+                return Ok(AcquireOutcome::Acquired(key));
             }
         }
         info!("acquire: {artist} - {title}: soulseek found nothing");
@@ -1277,7 +1346,7 @@ async fn add_torrent(
     state: &AppState,
     magnet: String,
     quality: &str,
-) -> Result<(), StatusCode> {
+) -> Result<String, StatusCode> {
     let hash = infohash_from_magnet(&magnet).ok_or(StatusCode::BAD_REQUEST)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -1323,13 +1392,9 @@ async fn add_torrent(
     }
 
     info!("acquired a release for a request");
-    set_import_quality(
-        state,
-        format!("torrent:{}", hash.to_ascii_lowercase()),
-        quality,
-    )
-    .await;
-    Ok(())
+    let key = format!("torrent:{}", hash.to_ascii_lowercase());
+    set_import_quality(state, key.clone(), quality).await;
+    Ok(key)
 }
 
 /// Find the best indexer row for a release, trying a few query shapes.
@@ -1705,7 +1770,9 @@ async fn import_loop(state: AppState) {
                 Err(error) => warn!("soulseek import pass failed: {error}"),
             }
         }
-        if moved {
+        // In worker mode the server triggers the scan when it receives
+        // `completed`; the sidecar's own admin-token scan would be a duplicate.
+        if moved && state.config.worker_token.is_none() {
             trigger_scan(&client, &state.config).await;
         }
     }
@@ -1782,6 +1849,7 @@ async fn import_once(
             .await
             .unwrap_or(default_quality);
         let mut moved = 0u32;
+        let mut torrent_paths: Vec<PathBuf> = Vec::new();
         for file in &details.files {
             if !file.included {
                 continue;
@@ -1819,6 +1887,7 @@ async fn import_once(
             }
             if let Some(filed) = import_audio(&source, &destination, &quality).await {
                 moved += 1;
+                torrent_paths.push(filed.clone());
                 imported_paths.push(filed);
             }
         }
@@ -1840,6 +1909,19 @@ async fn import_once(
                 "imported {moved} file(s) from torrent {}",
                 torrent.info_hash
             );
+            let key = format!("torrent:{}", torrent.info_hash.to_ascii_lowercase());
+            if let Some(job) = state.worker_jobs.write().await.remove(&key) {
+                let paths = relative_paths(&torrent_paths, &job.library_root);
+                report_worker_status(
+                    state,
+                    &job.server_id,
+                    "completed",
+                    &paths,
+                    None,
+                    None,
+                )
+                .await;
+            }
         }
     }
 
@@ -3283,6 +3365,7 @@ async fn import_soulseek(
                 .await
                 .unwrap_or(default_quality);
             let mut moved = 0u32;
+            let mut directory_paths: Vec<PathBuf> = Vec::new();
             for path in local {
                 let name = path
                     .file_name()
@@ -3306,6 +3389,7 @@ async fn import_soulseek(
                 }
                 if let Some(filed) = import_audio(&path, &destination, &quality).await {
                     moved += 1;
+                    directory_paths.push(filed.clone());
                     imported_paths.push(filed);
                 }
             }
@@ -3314,6 +3398,18 @@ async fn import_soulseek(
                 take_import_quality(state, &quality_key).await;
                 moved_any = true;
                 info!("soulseek: imported {moved} file(s) into {folder}");
+                if let Some(job) = state.worker_jobs.write().await.remove(&quality_key) {
+                    let paths = relative_paths(&directory_paths, &job.library_root);
+                    report_worker_status(
+                        state,
+                        &job.server_id,
+                        "completed",
+                        &paths,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -3665,7 +3761,7 @@ async fn acquire_in_background(
     )
     .await
     {
-        Ok(AcquireOutcome::Acquired) => {
+        Ok(AcquireOutcome::Acquired(_)) => {
             set_request_status(&state, &id, "approved").await;
             info!("request acquired: {artist} - {title}");
         }
@@ -3678,6 +3774,240 @@ async fn acquire_in_background(
             warn!("request {id} failed ({status:?}): {artist} - {title}");
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerJobClaim {
+    id: String,
+    library_root: String,
+    #[serde(default)]
+    release_group_mbid: Option<String>,
+    artist: String,
+    title: String,
+    #[serde(default)]
+    year: Option<i32>,
+    quality: String,
+    #[serde(default)]
+    lease_seconds: i64,
+}
+
+fn bearer_value(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// A constant-time comparison for the worker token. The length is not
+/// secret; the bytes are compared without returning at the first difference.
+fn tokens_equal(expected: &str, provided: &str) -> bool {
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in expected.bytes().zip(provided.bytes()) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+fn worker_authorized(config: &Config, headers: &HeaderMap) -> bool {
+    let Some(expected) = config.worker_token.as_deref() else {
+        return false;
+    };
+    let Some(provided) = bearer_value(headers) else {
+        return false;
+    };
+    tokens_equal(expected, provided)
+}
+
+async fn worker_loop(state: Arc<AppState>) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let interval = state.config.worker_poll_interval_secs.max(5);
+    loop {
+        heartbeat_worker_jobs(&state, &client).await;
+        if let Some(job) = claim_worker_job(&state, &client).await {
+            let job_state = state.clone();
+            tokio::spawn(async move { run_worker_job(job_state, job).await });
+        }
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+    }
+}
+
+async fn claim_worker_job(
+    state: &AppState,
+    client: &reqwest::Client,
+) -> Option<WorkerJobClaim> {
+    let token = state.config.worker_token.as_deref()?;
+    let base = state.config.waveflow_url.trim_end_matches('/');
+    let response = client
+        .post(format!("{base}/api/v2/acquisition/worker/claim"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "worker_id": state.config.worker_id }))
+        .send()
+        .await
+        .map_err(|error| warn!("worker: claim failed: {error}"))
+        .ok()?;
+    match response.status().as_u16() {
+        200 => response
+            .json::<WorkerJobClaim>()
+            .await
+            .map_err(|error| warn!("worker: could not read the claimed job: {error}"))
+            .ok(),
+        204 => None,
+        status => {
+            warn!("worker: claim returned {status}");
+            None
+        }
+    }
+}
+
+async fn run_worker_job(state: Arc<AppState>, job: WorkerJobClaim) {
+    info!(
+        "worker: claimed {} - {} ({:?}), lease {}s",
+        job.artist, job.title, job.year, job.lease_seconds
+    );
+    let quality = if valid_quality(&job.quality) {
+        job.quality.as_str()
+    } else {
+        state.config.quality.as_str()
+    };
+    match try_acquire(
+        &state,
+        &job.artist,
+        &job.title,
+        job.release_group_mbid.as_deref(),
+        None,
+        Some(quality),
+    )
+    .await
+    {
+        Ok(AcquireOutcome::Acquired(key)) => {
+            state.worker_jobs.write().await.insert(
+                key.clone(),
+                WorkerJob {
+                    server_id: job.id.clone(),
+                    library_root: PathBuf::from(&job.library_root),
+                },
+            );
+            info!(
+                "worker: enqueued {} - {} ({key}) for server job {}",
+                job.artist, job.title, job.id
+            );
+        }
+        Ok(AcquireOutcome::NotFound) => {
+            report_worker_status(&state, &job.id, "not_found", &[], None, None).await;
+        }
+        Err(status) => {
+            report_worker_status(
+                &state,
+                &job.id,
+                "failed",
+                &[],
+                Some("worker_error"),
+                Some(&format!("acquisition failed with {status:?}")),
+            )
+            .await;
+        }
+    }
+}
+
+async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
+    let Some(token) = state.config.worker_token.as_deref() else {
+        return;
+    };
+    let base = state.config.waveflow_url.trim_end_matches('/');
+    let ids: Vec<String> = state
+        .worker_jobs
+        .read()
+        .await
+        .values()
+        .map(|job| job.server_id.clone())
+        .collect();
+    for id in ids {
+        let response = client
+            .post(format!(
+                "{base}/api/v2/acquisition/worker/jobs/{id}/heartbeat"
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "worker_id": state.config.worker_id }))
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().as_u16() == 404 => {
+                state
+                    .worker_jobs
+                    .write()
+                    .await
+                    .retain(|_, job| job.server_id != id);
+            }
+            Ok(response) if !response.status().is_success() => {
+                warn!("worker: heartbeat for {id} returned {}", response.status());
+            }
+            Err(error) => warn!("worker: heartbeat for {id} failed: {error}"),
+            _ => {}
+        }
+    }
+}
+
+async fn report_worker_status(
+    state: &AppState,
+    server_id: &str,
+    status: &str,
+    paths: &[String],
+    error_code: Option<&str>,
+    error_detail: Option<&str>,
+) {
+    let Some(token) = state.config.worker_token.as_deref() else {
+        return;
+    };
+    let base = state.config.waveflow_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let body = serde_json::json!({
+        "worker_id": state.config.worker_id,
+        "status": status,
+        "imported_paths": paths,
+        "error_code": error_code,
+        "error_detail": error_detail,
+    });
+    match client
+        .post(format!(
+            "{base}/api/v2/acquisition/worker/jobs/{server_id}/status"
+        ))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) if !response.status().is_success() => {
+            warn!(
+                "worker: status {status} for {server_id} returned {}",
+                response.status()
+            );
+        }
+        Err(error) => warn!("worker: status {status} for {server_id} failed: {error}"),
+        _ => {}
+    }
+}
+
+fn relative_paths(paths: &[PathBuf], root: &std::path::Path) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|path| path.strip_prefix(root).ok())
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 async fn set_request_status(state: &AppState, id: &str, status: &str) {
