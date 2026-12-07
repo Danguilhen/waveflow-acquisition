@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json},
-    routing::{get, post},
+    routing::get,
     Router,
 };
 use clap::Parser;
@@ -12,7 +12,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -33,22 +32,17 @@ struct Config {
     /// Where finished torrents are filed for the library to scan. `None`
     /// disables importing: files stay in the download directory.
     import_dir: Option<std::path::PathBuf>,
-    /// WaveFlow server base URL, for triggering a scan after an import.
+    /// WaveFlow server base URL, for the worker handshake.
     waveflow_url: String,
-    /// File holding a WaveFlow admin API token (used to trigger scans).
-    waveflow_token_file: Option<std::path::PathBuf>,
     /// How often the importer looks for finished torrents.
     import_interval_secs: u64,
     /// slskd base URL (loopback). `None` when Soulseek is not configured.
     soulseek_url: Option<String>,
     /// Directory ClamAV-quarantined files are moved to.
     quarantine_dir: std::path::PathBuf,
-    /// What an imported file should become: `source`, `flac`, `mp3-320` or
-    /// `opus-160`.
+    /// What an imported file should become when a job does not choose:
+    /// `source`, `flac`, `mp3-320` or `opus-160`.
     quality: String,
-    /// Whether the quality is fixed by the deployment (Nix) rather than
-    /// selectable by an administrator.
-    quality_locked: bool,
     /// The token the server uses to call this worker, and this worker uses to
     /// claim and report jobs. Absent, the worker loop does not start.
     worker_token: Option<String>,
@@ -62,36 +56,15 @@ fn valid_quality(value: &str) -> bool {
     matches!(value, "source" | "flac" | "mp3-320" | "opus-160")
 }
 
-const QUALITY_PROFILES: [&str; 4] = ["source", "flac", "mp3-320", "opus-160"];
-
-fn load_active_quality(config: &Config) -> String {
-    if config.quality_locked {
-        return config.quality.clone();
-    }
-    std::fs::read_to_string(config.data_dir.join("quality.json"))
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| valid_quality(value))
-        .unwrap_or_else(|| config.quality.clone())
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 async fn current_quality(state: &AppState) -> String {
     state.quality.read().await.clone()
-}
-
-async fn save_quality(state: &AppState, quality: &str) -> bool {
-    if state.config.quality_locked || !valid_quality(quality) {
-        return false;
-    }
-    *state.quality.write().await = quality.to_string();
-    let path = state.config.data_dir.join("quality.json");
-    match tokio::fs::write(&path, quality).await {
-        Ok(()) => true,
-        Err(error) => {
-            warn!("quality: could not save {}: {error}", path.display());
-            false
-        }
-    }
 }
 
 fn load_import_qualities(data_dir: &std::path::Path) -> HashMap<String, String> {
@@ -190,24 +163,16 @@ struct AppState {
     searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
     /// Release-group details already fetched, keyed by mbid.
     releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
-    /// Sampled transfer stats for the admin dashboard: the live 24-hour ring.
-    stats: Arc<RwLock<Vec<StatSample>>>,
-    /// One-minute rollups kept for seven days, across restarts.
-    stats_daily: Arc<RwLock<Vec<StatSample>>>,
-    /// The active import quality, changeable by an admin when not locked.
+    /// The configured fallback import quality.
     quality: Arc<RwLock<String>>,
     /// Quality chosen for a download that has not been imported yet. Keyed by
     /// `torrent:<infohash>` or `soulseek:<user>|<remote dir>`.
     import_qualities: Arc<RwLock<HashMap<String, String>>>,
-    /// Short-lived admin decisions, keyed by a hash of the session bearer.
-    identities: Arc<RwLock<HashMap<u64, (Identity, std::time::Instant)>>>,
-    /// Metadata request windows, keyed by account or client address.
+    /// Cover-image request windows, keyed by client address.
     rate: Arc<Mutex<RateLimiter>>,
     /// Server jobs whose download is in flight, keyed by
     /// `torrent:<infohash>` or `soulseek:<user>|<directory>`.
     worker_jobs: Arc<RwLock<HashMap<String, WorkerJob>>>,
-    /// Requests and their decisions, persisted under the data dir.
-    requests: Arc<RwLock<Vec<AcquireRequest>>>,
 }
 
 /// One approved server request this worker has enqueued. The key is what the
@@ -217,46 +182,6 @@ struct WorkerJob {
     server_id: String,
     library_root: PathBuf,
     started: Instant,
-}
-
-/// One dashboard sample: bytes/second over the tunnel, and queue depth.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StatSample {
-    t: i64,
-    down_bps: u64,
-    up_bps: u64,
-    active: u32,
-    queued: u32,
-    /// Cumulative bytes, for totals.
-    down_bytes: u64,
-    up_bytes: u64,
-}
-
-/// A release requested by a person, waiting on (or decided by) an admin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AcquireRequest {
-    id: String,
-    artist: String,
-    title: String,
-    #[serde(default)]
-    year: Option<i32>,
-    #[serde(default)]
-    mbid: Option<String>,
-    /// Who asked, from their WaveFlow session.
-    #[serde(default)]
-    user: Option<String>,
-    /// What they typed in the search box. A track title that led to this album
-    /// is a useful hint for matching a folder whose name differs.
-    #[serde(default)]
-    query: Option<String>,
-    /// The quality chosen for this request: source, flac, mp3-320 or opus-160.
-    #[serde(default)]
-    quality: Option<String>,
-    /// pending | acquiring | approved | refused | notfound
-    status: String,
-    created_at: i64,
-    #[serde(default)]
-    decided_by: Option<String>,
 }
 
 /// One MusicBrainz release group, as the web client presents it. No torrent,
@@ -287,22 +212,6 @@ struct TorrentResult {
 #[derive(Debug, Deserialize)]
 struct SearchParams {
     q: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcquireParams {
-    /// A magnet pasted by hand (the fallback path). Absent when the request
-    /// names a MusicBrainz release instead.
-    #[serde(default)]
-    magnet: Option<String>,
-    #[serde(default)]
-    mbid: Option<String>,
-    #[serde(default)]
-    artist: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    year: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,7 +250,6 @@ async fn main() -> Result<()> {
         data_dir: cli.data_dir.clone(),
         import_dir: cli.import_dir.clone(),
         waveflow_url: cli.waveflow_url.clone(),
-        waveflow_token_file: cli.waveflow_token_file.clone(),
         import_interval_secs: cli.import_interval_secs,
         soulseek_url: {
             let url = cli.soulseek_url.trim().trim_end_matches('/').to_string();
@@ -354,7 +262,6 @@ async fn main() -> Result<()> {
             warn!("unknown quality {:?}; using source", cli.quality);
             "source".to_string()
         },
-        quality_locked: cli.quality_locked,
         worker_token,
         worker_id: cli.worker_id.clone(),
         worker_poll_interval_secs: cli.worker_poll_interval_secs,
@@ -382,20 +289,10 @@ async fn main() -> Result<()> {
         config: config.clone(),
         searches: Arc::new(RwLock::new(HashMap::new())),
         releases: Arc::new(RwLock::new(HashMap::new())),
-        stats: Arc::new(RwLock::new(load_stats(
-            &config.data_dir.join("stats-live.json"),
-            STATS_LIVE_RETENTION_MS,
-        ))),
-        stats_daily: Arc::new(RwLock::new(load_stats(
-            &config.data_dir.join("stats-daily.json"),
-            STATS_DAILY_RETENTION_MS,
-        ))),
-        quality: Arc::new(RwLock::new(load_active_quality(&config))),
+        quality: Arc::new(RwLock::new(config.quality.clone())),
         import_qualities: Arc::new(RwLock::new(load_import_qualities(&config.data_dir))),
-        identities: Arc::new(RwLock::new(HashMap::new())),
         rate: Arc::new(Mutex::new(RateLimiter::default())),
         worker_jobs: Arc::new(RwLock::new(HashMap::new())),
-        requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
     // The importer moves finished torrents into the library's folder; the
@@ -466,12 +363,6 @@ struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:4533", env = "WAVEFLOW_ACQ_WAVEFLOW_URL")]
     waveflow_url: String,
 
-    /// File with a WaveFlow admin API token, used to trigger a scan after an
-    /// import. Without it the importer still moves files; the library picks
-    /// them up on its next scheduled scan.
-    #[arg(long, env = "WAVEFLOW_ACQ_WAVEFLOW_TOKEN_FILE")]
-    waveflow_token_file: Option<std::path::PathBuf>,
-
     #[arg(long = "import-interval", default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
     import_interval_secs: u64,
 
@@ -483,10 +374,6 @@ struct Cli {
     /// What imported files become: source, flac, mp3-320 or opus-160.
     #[arg(long, default_value = "source", env = "WAVEFLOW_ACQ_QUALITY")]
     quality: String,
-
-    /// Deployment fixes the quality; the admin UI may not change it.
-    #[arg(long, default_value_t = false, env = "WAVEFLOW_ACQ_QUALITY_LOCKED")]
-    quality_locked: bool,
 
     /// Walk the import directory once, transcode every audio file to the
     /// configured quality, and exit.
@@ -517,21 +404,9 @@ async fn search(
     headers: HeaderMap,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<Vec<MusicResult>>, StatusCode> {
-    // The server calls this with the worker token; a person's browser calls
-    // it with a session. The worker token is not a user and is not charged to
-    // one account's window.
-    if !worker_authorized(&state.config, &headers) {
-        let identity = identify(&state, &headers).await?;
-        if !allow_request(
-            &state,
-            format!("search:{}", identity.username),
-            SEARCH_RATE_LIMIT,
-        )
-        .await
-        {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-    }
+    // The server is the only caller and presents the worker token. There is
+    // no user session on this service.
+    require_worker(&state.config, &headers)?;
 
     let q = params.q.trim().to_string();
     if q.is_empty() {
@@ -577,8 +452,9 @@ async fn cover(
     headers: HeaderMap,
     Query(params): Query<CoverParams>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    // An `<img>` cannot send the bearer, so covers are limited per address
-    // rather than per account. Nginx writes `X-Real-IP` from the connection.
+    require_worker(&state.config, &headers)?;
+    // The server forwards the viewer's address; covers are limited per
+    // address as well as by the worker token.
     if !allow_request(
         &state,
         format!("cover:{}", client_ip(&headers)),
@@ -665,6 +541,7 @@ struct MbRecordingResponse {
 #[derive(Debug, Deserialize)]
 struct MbRecording {
     #[serde(default)]
+    #[allow(dead_code)]
     title: String,
     #[serde(rename = "artist-credit", default)]
     artist_credit: Vec<MbArtistCredit>,
@@ -1012,18 +889,7 @@ async fn release(
     headers: HeaderMap,
     Query(params): Query<ReleaseParams>,
 ) -> Result<Json<ReleaseDetail>, StatusCode> {
-    if !worker_authorized(&state.config, &headers) {
-        let identity = identify(&state, &headers).await?;
-        if !allow_request(
-            &state,
-            format!("release:{}", identity.username),
-            RELEASE_RATE_LIMIT,
-        )
-        .await
-        {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-    }
+    require_worker(&state.config, &headers)?;
 
     if !is_valid_mbid(&params.mbid) {
         return Err(StatusCode::BAD_REQUEST);
@@ -1130,43 +996,6 @@ async fn fetch_release_detail(
     })
 }
 
-/// POST /acquire — hand rqbit the torrent for a request.
-///
-/// A request names a MusicBrainz release (artist + title). The sidecar finds
-/// the best-matching indexer row for it and grabs that; the caller never sees
-/// the torrent. A raw `magnet` is still accepted for the manual fallback.
-///
-/// rqbit's `POST /torrents` reads the magnet as the **request body**, not as
-/// JSON, so the string is sent as `text/plain`.
-async fn acquire(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(params): Json<AcquireParams>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    // The low-level path is for an administrator (manual magnets, scripts).
-    require_admin(&state, &headers).await?;
-
-    if let Some(magnet) = params
-        .magnet
-        .as_deref()
-        .map(str::trim)
-        .filter(|magnet| !magnet.is_empty())
-    {
-        let quality = current_quality(&state).await;
-        let _ = add_torrent(&state, magnet.to_string(), &quality).await?;
-        return Ok(Json(serde_json::json!({ "ok": true })));
-    }
-
-    let artist = params.artist.as_deref().unwrap_or("").trim().to_string();
-    let title = params.title.as_deref().unwrap_or("").trim().to_string();
-    if artist.is_empty() || title.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    match try_acquire(&state, &artist, &title, params.mbid.as_deref(), None, None).await? {
-        AcquireOutcome::Acquired(_) => Ok(Json(serde_json::json!({ "ok": true }))),
-        AcquireOutcome::NotFound => Err(StatusCode::NOT_FOUND),
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcquireOutcome {
@@ -1519,37 +1348,6 @@ fn first_token(value: &str) -> String {
         .to_string()
 }
 
-/// GET /torrents — list torrents from rqbit.
-async fn list_torrents(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    // The download list names everything in flight; it is administration's,
-    // not a public catalogue.
-    require_admin(&state, &headers).await?;
-    let client = reqwest::Client::new();
-    let url = format!("{}/torrents", state.config.rqbit_url);
-
-    let res = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|err| {
-            warn!("rqbit list failed: {err}");
-            StatusCode::BAD_GATEWAY
-        })?;
-
-    if !res.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-
-    let body: serde_json::Value = res.json().await.map_err(|err| {
-        warn!("rqbit list parse failed: {err}");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    Ok(Json(body))
-}
 
 /// Public trackers kept in the magnet for an indexer row that names none.
 const PUBLIC_TRACKERS: [&str; 5] = [
@@ -1692,6 +1490,10 @@ struct RqbitTorrentLite {
 struct RqbitStats {
     state: String,
     finished: bool,
+    #[serde(default)]
+    progress_bytes: u64,
+    #[serde(default)]
+    total_bytes: u64,
 }
 
 /// The subset of `/torrents/{id}` (TorrentDetails) the importer moves.
@@ -1709,11 +1511,6 @@ struct RqbitFile {
     included: bool,
 }
 
-/// A WaveFlow library, reduced to its id for the scan call.
-#[derive(Debug, Deserialize)]
-struct WaveflowLibrary {
-    id: String,
-}
 
 /// Poll rqbit forever, filing each finished torrent and rescanning the library.
 async fn import_loop(state: AppState) {
@@ -1732,24 +1529,15 @@ async fn import_loop(state: AppState) {
 
     loop {
         tokio::time::sleep(Duration::from_secs(interval)).await;
-        let mut moved = false;
-        match import_once(&client, &state, &import_dir, &mut imported).await {
-            Ok(true) => moved = true,
-            Ok(false) => {}
-            Err(error) => warn!("torrent import pass failed: {error}"),
+        if let Err(error) = import_once(&client, &state, &import_dir, &mut imported).await {
+            warn!("torrent import pass failed: {error}");
         }
         if state.config.soulseek_url.is_some() {
-            match import_soulseek(&client, &state, &import_dir).await {
-                Ok(true) => moved = true,
-                Ok(false) => {}
-                Err(error) => warn!("soulseek import pass failed: {error}"),
+            if let Err(error) = import_soulseek(&client, &state, &import_dir).await {
+                warn!("soulseek import pass failed: {error}");
             }
         }
-        // In worker mode the server triggers the scan when it receives
-        // `completed`; the sidecar's own admin-token scan would be a duplicate.
-        if moved && state.config.worker_token.is_none() {
-            trigger_scan(&client, &state.config).await;
-        }
+        // The server queues the scan when the worker reports `completed`.
     }
 }
 
@@ -1911,64 +1699,6 @@ async fn import_once(
     Ok(moved_any)
 }
 
-/// Ask WaveFlow to scan every library, so the files just filed appear at once
-/// rather than at the next scheduled scan. Best effort: without a token the
-/// files are still filed, and the periodic scan still finds them.
-async fn trigger_scan(client: &reqwest::Client, config: &Config) {
-    let Some(token_file) = config.waveflow_token_file.as_ref() else {
-        return;
-    };
-    let token = match tokio::fs::read_to_string(token_file).await {
-        Ok(token) => token.trim().to_string(),
-        Err(error) => {
-            warn!("import: could not read WaveFlow token: {error}");
-            return;
-        }
-    };
-    if token.is_empty() {
-        return;
-    }
-    let base = config.waveflow_url.trim_end_matches('/');
-    let libraries: Vec<WaveflowLibrary> = match client
-        .get(format!("{base}/api/v2/libraries"))
-        .bearer_auth(&token)
-        .send()
-        .await
-    {
-        Ok(response) => match response.error_for_status() {
-            Ok(response) => match response.json().await {
-                Ok(libraries) => libraries,
-                Err(error) => {
-                    warn!("import: could not parse WaveFlow libraries: {error}");
-                    return;
-                }
-            },
-            Err(error) => {
-                warn!("import: WaveFlow libraries refused: {error}");
-                return;
-            }
-        },
-        Err(error) => {
-            warn!("import: WaveFlow unreachable: {error}");
-            return;
-        }
-    };
-
-    let mut scanned = 0;
-    for library in &libraries {
-        if client
-            .post(format!("{base}/api/v2/libraries/{}/scans", library.id))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map(|response| response.status().is_success())
-            .unwrap_or(false)
-        {
-            scanned += 1;
-        }
-    }
-    info!("import: asked WaveFlow to scan {scanned} library(ies)");
-}
 
 // ---------------------------------------------------------------------------
 // Safety: only real, ClamAV-clean audio ever enters the library
@@ -2301,7 +2031,7 @@ struct TranscodeReport {
 /// One-off migration: transcode every audio file under `dir` to the active
 /// quality, delete the originals, and write a before/after report.
 async fn transcode_library(config: &Config, dir: &std::path::Path) {
-    let quality = load_active_quality(config);
+    let quality = config.quality.clone();
     if quality != "opus-160" && quality != "mp3-320" {
         warn!(
             "transcode: active quality is {quality:?}; nothing to do (use opus-160 or mp3-320)"
@@ -2376,11 +2106,6 @@ async fn transcode_library(config: &Config, dir: &std::path::Path) {
         report.after_bytes,
         report.saved_bytes
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    trigger_scan(&client, config).await;
 }
 async fn validate_staged(source: &std::path::Path, quarantine: &std::path::Path) -> bool {
     let name = source.to_string_lossy().to_string();
@@ -2826,12 +2551,7 @@ async fn backfill_lyrics(config: &Config, dir: &std::path::Path) {
         audio.len(),
         dir.display()
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     prefetch_lyrics(config, &audio).await;
-    trigger_scan(&client, config).await;
     info!("lyrics: backfill finished");
 }
 
@@ -3436,32 +3156,13 @@ fn last_segment(directory: &str) -> String {
 // Requests, approval, gaps, and the live dashboard behind the admin screen
 // ---------------------------------------------------------------------------
 
-/// The WaveFlow session bearer decides who may do what. The sidecar asks the
-/// library server who the credential belongs to and whether it carries
-/// administrative authority; nothing the browser sends names the caller.
-#[derive(Debug, Clone)]
-struct Identity {
-    username: String,
-    admin: bool,
-}
 
-/// What `GET /api/v2/account` answers for the bearer.
-#[derive(Deserialize)]
-struct AccountResponse {
-    username: String,
-    #[serde(default)]
-    admin: bool,
-}
 
-/// How long an admin decision is trusted before asking WaveFlow again.
-const IDENTITY_TTL: Duration = Duration::from_secs(30);
 
 /// Metadata request limits: enough for a person searching and opening a few
 /// releases in a minute, low enough that one credential cannot drive the
 /// indexers. Covers are images, so they get a wider allowance.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-const SEARCH_RATE_LIMIT: u32 = 30;
-const RELEASE_RATE_LIMIT: u32 = 30;
 const COVER_RATE_LIMIT: u32 = 240;
 /// Successful answers kept in memory; the caches are a courtesy, not a store.
 const SEARCH_CACHE_MAX: usize = 256;
@@ -3474,83 +3175,7 @@ const MAX_SEARCH_CHARS: usize = 200;
 /// because the heartbeat is what keeps the lease alive.
 const WORKER_JOB_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 
-fn token_key(token: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    token.hash(&mut hasher);
-    hasher.finish()
-}
 
-async fn identify(state: &AppState, headers: &HeaderMap) -> Result<Identity, StatusCode> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let key = token_key(token);
-    {
-        let cache = state.identities.read().await;
-        if let Some((identity, at)) = cache.get(&key) {
-            if at.elapsed() < IDENTITY_TTL {
-                return Ok(identity.clone());
-            }
-        }
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let url = format!(
-        "{}/api/v2/account",
-        state.config.waveflow_url.trim_end_matches('/')
-    );
-    let response = match client.get(&url).bearer_auth(token).send().await {
-        Ok(response) => response,
-        // WaveFlow being slow or down is not the listener's session expiring:
-        // a 401 here would send the browser through a renewal and possibly a
-        // sign-out. Say the upstream failed instead, and let the client keep
-        // the curve it already has.
-        Err(error) => {
-            warn!("identify: WaveFlow unreachable: {error}");
-            return Err(StatusCode::BAD_GATEWAY);
-        }
-    };
-    let identity = match response.status().as_u16() {
-        200 => match response.json::<AccountResponse>().await {
-            Ok(account) => Identity {
-                username: account.username,
-                admin: account.admin,
-            },
-            Err(error) => {
-                warn!("identify: WaveFlow sent an unreadable account: {error}");
-                return Err(StatusCode::BAD_GATEWAY);
-            }
-        },
-        401 => return Err(StatusCode::UNAUTHORIZED),
-        403 => return Err(StatusCode::FORBIDDEN),
-        _ => return Err(StatusCode::BAD_GATEWAY),
-    };
-    {
-        let mut cache = state.identities.write().await;
-        cache.retain(|_, (_, at)| at.elapsed() < IDENTITY_TTL);
-        cache.insert(key, (identity.clone(), std::time::Instant::now()));
-    }
-    Ok(identity)
-}
-
-async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if identify(state, headers).await?.admin {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
-    }
-}
 
 /// Counts one request against `key`, or refuses it. The key names the account
 /// for metadata calls and the client address for covers, which cannot carry a
@@ -3588,190 +3213,12 @@ where
     map.insert(key, value);
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
 
-fn new_request_id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!("r{nanos}")
-}
 
-fn load_requests(data_dir: &std::path::Path) -> Vec<AcquireRequest> {
-    std::fs::read(data_dir.join("requests.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
 
-async fn save_requests(state: &AppState, requests: &[AcquireRequest]) {
-    let path = state.config.data_dir.join("requests.json");
-    match serde_json::to_vec_pretty(requests) {
-        Ok(bytes) => {
-            if let Err(error) = tokio::fs::write(&path, bytes).await {
-                warn!("could not save requests to {}: {error}", path.display());
-            }
-        }
-        Err(error) => warn!("could not encode requests: {error}"),
-    }
-}
 
-#[derive(Debug, Deserialize)]
-struct SubmitRequest {
-    artist: String,
-    title: String,
-    #[serde(default)]
-    year: Option<i32>,
-    #[serde(default)]
-    mbid: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    quality: Option<String>,
-}
 
-/// POST /request — anyone signed in. Admins acquire in the background;
-/// everyone else is queued for approval.
-async fn submit_request(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<SubmitRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let identity = identify(&state, &headers).await?;
-    let artist = body.artist.trim().to_string();
-    let title = body.title.trim().to_string();
-    if artist.is_empty() || title.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
 
-    if identity.admin {
-        // The caller is the requester, and the administrator who acquired it
-        // without a second decision.
-        let user = Some(identity.username.clone());
-        let request = AcquireRequest {
-            id: new_request_id(),
-            artist: artist.clone(),
-            title: title.clone(),
-            year: body.year,
-            mbid: body.mbid.clone(),
-            user: user.clone(),
-            query: body.query.clone(),
-            quality: body.quality.clone(),
-            status: "acquiring".to_string(),
-            created_at: now_ms(),
-            decided_by: user,
-        };
-        {
-            let mut requests = state.requests.write().await;
-            requests.insert(0, request.clone());
-            save_requests(&state, &requests).await;
-        }
-        info!(
-            "request accepted: {} - {} (by {})",
-            request.artist,
-            request.title,
-            request.user.as_deref().unwrap_or("an administrator")
-        );
-        // The search can take half a minute. The browser gets its answer now;
-        // the work continues even if the page is closed or the connection
-        // drops, which is what a request means.
-        let background = state.clone();
-        let id = request.id.clone();
-        let query = body.query;
-        let quality = body.quality;
-        tokio::spawn(async move {
-            acquire_in_background(background, id, artist, title, body.mbid, query, quality).await;
-        });
-        return Ok(Json(serde_json::json!({
-            "status": "acquiring",
-            "id": request.id,
-        })));
-    }
-
-    let request = AcquireRequest {
-        id: new_request_id(),
-        artist,
-        title,
-        year: body.year,
-        mbid: body.mbid,
-        user: Some(identity.username),
-        query: body.query,
-        quality: body.quality,
-        status: "pending".to_string(),
-        created_at: now_ms(),
-        decided_by: None,
-    };
-    {
-        let mut requests = state.requests.write().await;
-        requests.insert(0, request.clone());
-        save_requests(&state, &requests).await;
-    }
-    info!(
-        "request pending: {} - {} (by {})",
-        request.artist,
-        request.title,
-        request.user.as_deref().unwrap_or("someone")
-    );
-    Ok(Json(serde_json::json!({
-        "status": "pending",
-        "id": request.id,
-    })))
-}
-
-/// Run one acquisition, then record what became of it. Kept out of the HTTP
-/// handler so a slow Soulseek search is not tied to a browser connection.
-async fn acquire_in_background(
-    state: Arc<AppState>,
-    id: String,
-    artist: String,
-    title: String,
-    mbid: Option<String>,
-    query: Option<String>,
-    quality: Option<String>,
-) {
-    // A resume may have read the request before another task finished it.
-    // Only an `acquiring` request still needs the search.
-    {
-        let requests = state.requests.read().await;
-        let still_acquiring = requests
-            .iter()
-            .find(|request| request.id == id)
-            .map(|request| request.status == "acquiring")
-            .unwrap_or(false);
-        if !still_acquiring {
-            return;
-        }
-    }
-    match try_acquire(
-        &state,
-        &artist,
-        &title,
-        mbid.as_deref(),
-        query.as_deref(),
-        quality.as_deref(),
-    )
-    .await
-    {
-        Ok(AcquireOutcome::Acquired(_)) => {
-            set_request_status(&state, &id, "approved").await;
-            info!("request acquired: {artist} - {title}");
-        }
-        Ok(AcquireOutcome::NotFound) => {
-            set_request_status(&state, &id, "notfound").await;
-            info!("request not found: {artist} - {title}");
-        }
-        Err(status) => {
-            set_request_status(&state, &id, "notfound").await;
-            warn!("request {id} failed ({status:?}): {artist} - {title}");
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct WorkerJobClaim {
@@ -3822,6 +3269,17 @@ fn worker_authorized(config: &Config, headers: &HeaderMap) -> bool {
         return false;
     };
     tokens_equal(expected, provided)
+}
+
+fn require_worker(config: &Config, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if config.worker_token.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if worker_authorized(config, headers) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
 }
 
 async fn worker_loop(state: Arc<AppState>) {
@@ -3931,6 +3389,13 @@ async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
         .iter()
         .map(|(key, job)| (key.clone(), job.server_id.clone(), job.started))
         .collect();
+    // One downloads listing covers every Soulseek job this pass; asking once
+    // per job would multiply the same call.
+    let downloads = if jobs.iter().any(|(key, _, _)| key.starts_with("soulseek:")) {
+        slskd_downloads(client, state).await
+    } else {
+        Vec::new()
+    };
     for (key, id, started) in jobs {
         if started.elapsed() > WORKER_JOB_MAX {
             state.worker_jobs.write().await.remove(&key);
@@ -3945,12 +3410,23 @@ async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
             .await;
             continue;
         }
+        let (progress_bytes, total_bytes) = if let Some(hash) = key.strip_prefix("torrent:") {
+            torrent_progress(client, state, hash).await
+        } else if let Some(rest) = key.strip_prefix("soulseek:") {
+            soulseek_progress(&downloads, rest)
+        } else {
+            (None, None)
+        };
         let response = client
             .post(format!(
                 "{base}/api/v2/acquisition/worker/jobs/{id}/heartbeat"
             ))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "worker_id": state.config.worker_id }))
+            .json(&serde_json::json!({
+                "worker_id": state.config.worker_id,
+                "progress_bytes": progress_bytes,
+                "total_bytes": total_bytes,
+            }))
             .send()
             .await;
         match response {
@@ -3968,6 +3444,87 @@ async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
             _ => {}
         }
     }
+}
+
+/// Bytes moved and total bytes for an in-flight torrent, from rqbit's stats.
+async fn torrent_progress(
+    client: &reqwest::Client,
+    state: &AppState,
+    hash: &str,
+) -> (Option<i64>, Option<i64>) {
+    let url = format!("{}/torrents/{hash}/stats/v1", state.config.rqbit_url);
+    let stats: RqbitStats = match client.get(&url).send().await {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => match response.json().await {
+                Ok(stats) => stats,
+                Err(_) => return (None, None),
+            },
+            Err(_) => return (None, None),
+        },
+        Err(_) => return (None, None),
+    };
+    // Until the metadata arrives there is no total to show, and a `0 / 0`
+    // bar would be worse than the last known numbers.
+    if stats.total_bytes == 0 {
+        return (None, None);
+    }
+    (
+        Some(i64::try_from(stats.progress_bytes).unwrap_or(i64::MAX)),
+        Some(i64::try_from(stats.total_bytes).unwrap_or(i64::MAX)),
+    )
+}
+
+/// Fetch every active slskd download in one call.
+async fn slskd_downloads(
+    client: &reqwest::Client,
+    state: &AppState,
+) -> Vec<SlskdUserDownloads> {
+    let Some(base) = state.config.soulseek_url.as_deref() else {
+        return Vec::new();
+    };
+    match client
+        .get(format!("{base}/api/v0/transfers/downloads"))
+        .send()
+        .await
+    {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => response.json().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Bytes moved and total bytes for one Soulseek directory, keyed by the same
+/// `user|directory` the importer uses.
+fn soulseek_progress(users: &[SlskdUserDownloads], key: &str) -> (Option<i64>, Option<i64>) {
+    let Some((wanted_user, directory)) = key.split_once('|') else {
+        return (None, None);
+    };
+    let directory = directory.replace('\\', "/");
+    let Some(user) = users.iter().find(|user| user.username == wanted_user) else {
+        return (None, None);
+    };
+    let Some(transfer) = user
+        .directories
+        .iter()
+        .find(|transfer| transfer.directory.replace('\\', "/") == directory)
+    else {
+        return (None, None);
+    };
+    let total: u64 = transfer.files.iter().map(|file| file.size).sum();
+    if total == 0 {
+        return (None, None);
+    }
+    let moved: u64 = transfer
+        .files
+        .iter()
+        .map(|file| file.bytes_transferred.min(file.size))
+        .sum();
+    (
+        Some(i64::try_from(moved).unwrap_or(i64::MAX)),
+        Some(i64::try_from(total).unwrap_or(i64::MAX)),
+    )
 }
 
 async fn report_worker_status(
@@ -4021,336 +3578,16 @@ fn relative_paths(paths: &[PathBuf], root: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-async fn set_request_status(state: &AppState, id: &str, status: &str) {
-    let mut requests = state.requests.write().await;
-    if let Some(request) = requests.iter_mut().find(|request| request.id == id) {
-        request.status = status.to_string();
-    }
-    save_requests(state, &requests).await;
-}
 
-/// Re-run any acquisition a restart interrupted. `acquiring` is the only
-/// status that means "accepted but not yet decided".
-async fn resume_acquiring(state: Arc<AppState>) {
-    let pending: Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> = {
-        let requests = state.requests.read().await;
-        requests
-            .iter()
-            .filter(|request| request.status == "acquiring")
-            .map(|request| {
-                (
-                    request.id.clone(),
-                    request.artist.clone(),
-                    request.title.clone(),
-                    request.mbid.clone(),
-                    request.query.clone(),
-                    request.quality.clone(),
-                )
-            })
-            .collect()
-    };
-    for (id, artist, title, mbid, query, quality) in pending {
-        info!("resuming acquisition: {artist} - {title}");
-        let state = state.clone();
-        tokio::spawn(acquire_in_background(
-            state, id, artist, title, mbid, query, quality,
-        ));
-    }
-}
 
-/// GET /admin/quality — the declared and active import quality.
-async fn get_quality(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    Ok(Json(serde_json::json!({
-        "declared": state.config.quality,
-        "active": current_quality(&state).await,
-        "locked": state.config.quality_locked,
-        "profiles": QUALITY_PROFILES,
-    })))
-}
 
-#[derive(Debug, Deserialize)]
-struct QualityBody {
-    quality: String,
-}
 
-/// POST /admin/quality — change the active quality when the deployment allows
-/// it. A Nix-managed host is locked and answers 403.
-async fn set_quality(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<QualityBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    if state.config.quality_locked {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if !valid_quality(&body.quality) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if !save_quality(&state, &body.quality).await {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    Ok(Json(serde_json::json!({ "active": body.quality })))
-}
 
-/// GET /admin/stats?range=5m|30m|1h|6h|24h — the dashboard's live series.
-async fn admin_stats(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<StatsParams>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    let (window, label) = stats_window_ms(params.range.as_deref());
-    let cutoff = now_ms() - window;
-    let live = state.stats.read().await.clone();
-    let mut history: Vec<StatSample> = live
-        .into_iter()
-        .filter(|sample| sample.t >= cutoff)
-        .collect();
-    if history.len() < 2 {
-        // A fresh restart may have only a sample or two live; the minute
-        // rollups still cover the window, coarser but better than nothing.
-        let daily = state.stats_daily.read().await.clone();
-        history = daily
-            .into_iter()
-            .filter(|sample| sample.t >= cutoff)
-            .collect();
-    }
-    let history = downsample_stats(history, 360);
-    Ok(Json(serde_json::json!({
-        "range": label,
-        "history": history,
-    })))
-}
 
-#[derive(Debug, Deserialize)]
-struct StatsParams {
-    #[serde(default)]
-    range: Option<String>,
-}
 
-/// GET /requests — the signed-in listener's own requests, so a card can keep
-/// saying "awaiting approval" or "approved" after a reload. The bearer names
-/// the account; a caller cannot ask for another one, and the administrator's
-/// whole-queue view is the `/admin/requests` route behind `require_admin`.
-async fn my_requests(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let identity = identify(&state, &headers).await?;
-    let requests = state.requests.read().await;
-    let list: Vec<AcquireRequest> = requests
-        .iter()
-        .filter(|request| {
-            request
-                .user
-                .as_deref()
-                .map(|name| name.eq_ignore_ascii_case(&identity.username))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    Ok(Json(serde_json::json!({ "requests": list })))
-}
 
-/// GET /admin/requests — the approval queue, decisions, and gaps (notfound).
-async fn admin_requests(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    let requests = state.requests.read().await.clone();
-    Ok(Json(serde_json::json!({ "requests": requests })))
-}
 
-/// POST /admin/requests/:id/approve — accept now, acquire in the background.
-async fn approve_request(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    let (artist, title, mbid, status, query, quality) = {
-        let requests = state.requests.read().await;
-        let request = requests
-            .iter()
-            .find(|request| request.id == id)
-            .ok_or(StatusCode::NOT_FOUND)?;
-        (
-            request.artist.clone(),
-            request.title.clone(),
-            request.mbid.clone(),
-            request.status.clone(),
-            request.query.clone(),
-            request.quality.clone(),
-        )
-    };
-    // A second click, or a request a previous start already resumed, must not
-    // start a second download.
-    if status == "acquiring" || status == "approved" {
-        return Ok(Json(serde_json::json!({ "status": status })));
-    }
-    {
-        let mut requests = state.requests.write().await;
-        if let Some(request) = requests.iter_mut().find(|request| request.id == id) {
-            request.status = "acquiring".to_string();
-            request.decided_by = Some("admin".to_string());
-        }
-        save_requests(&state, &requests).await;
-    }
-    let background = state.clone();
-    let background_id = id.clone();
-    tokio::spawn(async move {
-        acquire_in_background(
-            background,
-            background_id,
-            artist,
-            title,
-            mbid,
-            query,
-            quality,
-        )
-        .await;
-    });
-    Ok(Json(serde_json::json!({ "status": "acquiring" })))
-}
 
-/// POST /admin/requests/:id/refuse — decline without acquiring.
-async fn refuse_request(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&state, &headers).await?;
-    let mut requests = state.requests.write().await;
-    let request = requests
-        .iter_mut()
-        .find(|request| request.id == id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    request.status = "refused".to_string();
-    request.decided_by = Some("admin".to_string());
-    save_requests(&state, &requests).await;
-    Ok(Json(serde_json::json!({ "status": "refused" })))
-}
-
-// ---------------------------------------------------------------------------
-// Dashboard sampling
-// ---------------------------------------------------------------------------
-
-/// Live 2-second samples kept for a day; the five ranges all read this ring.
-const STATS_LIVE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
-/// One-minute rollups kept for a week, across restarts.
-const STATS_DAILY_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const STATS_LIVE_CAP: usize = 43_200 + 120;
-const STATS_DAILY_CAP: usize = 10_080 + 60;
-
-/// The window a dashboard range asks for, and the label to echo back.
-fn stats_window_ms(range: Option<&str>) -> (i64, &'static str) {
-    match range.unwrap_or("1h") {
-        "5m" => (5 * 60 * 1000, "5m"),
-        "30m" => (30 * 60 * 1000, "30m"),
-        "1h" => (60 * 60 * 1000, "1h"),
-        "6h" => (6 * 60 * 60 * 1000, "6h"),
-        "24h" => (24 * 60 * 60 * 1000, "24h"),
-        _ => (60 * 60 * 1000, "1h"),
-    }
-}
-
-/// One minute of 2-second samples, averaged into a single point.
-struct MinuteBucket {
-    t: i64,
-    down_sum: u128,
-    up_sum: u128,
-    count: u64,
-    active: u32,
-    queued: u32,
-    down_bytes: u64,
-    up_bytes: u64,
-}
-
-impl MinuteBucket {
-    fn new(t: i64, sample: &StatSample) -> Self {
-        Self {
-            t,
-            down_sum: sample.down_bps as u128,
-            up_sum: sample.up_bps as u128,
-            count: 1,
-            active: sample.active,
-            queued: sample.queued,
-            down_bytes: sample.down_bytes,
-            up_bytes: sample.up_bytes,
-        }
-    }
-
-    fn add(&mut self, sample: &StatSample) {
-        self.down_sum += sample.down_bps as u128;
-        self.up_sum += sample.up_bps as u128;
-        self.count += 1;
-        self.active = sample.active;
-        self.queued = sample.queued;
-        self.down_bytes = sample.down_bytes;
-        self.up_bytes = sample.up_bytes;
-    }
-
-    fn finish(self) -> StatSample {
-        let count = self.count.max(1) as u128;
-        StatSample {
-            t: self.t,
-            down_bps: (self.down_sum / count) as u64,
-            up_bps: (self.up_sum / count) as u64,
-            active: self.active,
-            queued: self.queued,
-            down_bytes: self.down_bytes,
-            up_bytes: self.up_bytes,
-        }
-    }
-}
-
-/// Read a persisted series, dropping anything older than its window.
-fn load_stats(path: &std::path::Path, retention_ms: i64) -> Vec<StatSample> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok(mut samples) = serde_json::from_slice::<Vec<StatSample>>(&bytes) else {
-        warn!("stats: {} is not a readable series; starting empty", path.display());
-        return Vec::new();
-    };
-    let cutoff = now_ms() - retention_ms;
-    samples.retain(|sample| sample.t >= cutoff);
-    samples.sort_by_key(|sample| sample.t);
-    samples
-}
-
-/// Write a series atomically: a temporary file first, then a rename.
-async fn save_stats_file(path: &std::path::Path, samples: &[StatSample]) {
-    let tmp = path.with_extension("tmp");
-    let bytes = match serde_json::to_vec(samples) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            warn!("stats: could not encode {}: {error}", path.display());
-            return;
-        }
-    };
-    if let Err(error) = tokio::fs::write(&tmp, bytes).await {
-        warn!("stats: could not write {}: {error}", tmp.display());
-        return;
-    }
-    if let Err(error) = tokio::fs::rename(&tmp, path).await {
-        warn!("stats: could not replace {}: {error}", path.display());
-    }
-}
-
-/// Save both series, used on shutdown.
-async fn save_stats(state: &AppState) {
-    let live = state.stats.read().await.clone();
-    save_stats_file(&state.config.data_dir.join("stats-live.json"), &live).await;
-    let daily = state.stats_daily.read().await.clone();
-    save_stats_file(&state.config.data_dir.join("stats-daily.json"), &daily).await;
-}
 
 /// Wait for SIGTERM (systemd) or Ctrl-C.
 async fn shutdown_signal() {
@@ -4375,259 +3612,10 @@ async fn shutdown_signal() {
     }
 }
 
-/// Reduce a window to at most `max_points` averages, for the chart.
-fn downsample_stats(samples: Vec<StatSample>, max_points: usize) -> Vec<StatSample> {
-    if samples.len() <= max_points || samples.is_empty() {
-        return samples;
-    }
-    let first = samples.first().map(|sample| sample.t).unwrap_or(0);
-    let last = samples.last().map(|sample| sample.t).unwrap_or(first);
-    // `max_points - 1` intervals, so the last sample still falls inside the
-    // final bucket rather than starting one more.
-    let intervals = max_points.max(2) as i64 - 1;
-    let bucket_ms = ((last - first) / intervals).max(1);
-    let mut out = Vec::with_capacity(max_points + 1);
-    let mut bucket: Option<(i64, u128, u128, u64, u32, u32, u64, u64)> = None;
-    for sample in samples {
-        let index = sample.t / bucket_ms;
-        match bucket.as_mut() {
-            Some(current) if current.0 == index => {
-                current.1 += sample.down_bps as u128;
-                current.2 += sample.up_bps as u128;
-                current.3 += 1;
-                current.4 = sample.active;
-                current.5 = sample.queued;
-                current.6 = sample.down_bytes;
-                current.7 = sample.up_bytes;
-            }
-            _ => {
-                if let Some(current) = bucket.take() {
-                    out.push(finish_bucket(current, bucket_ms));
-                }
-                bucket = Some((
-                    index,
-                    sample.down_bps as u128,
-                    sample.up_bps as u128,
-                    1,
-                    sample.active,
-                    sample.queued,
-                    sample.down_bytes,
-                    sample.up_bytes,
-                ));
-            }
-        }
-    }
-    if let Some(current) = bucket {
-        out.push(finish_bucket(current, bucket_ms));
-    }
-    out
-}
 
-fn finish_bucket(
-    bucket: (i64, u128, u128, u64, u32, u32, u64, u64),
-    bucket_ms: i64,
-) -> StatSample {
-    let count = bucket.3.max(1) as u128;
-    StatSample {
-        t: bucket.0 * bucket_ms,
-        down_bps: (bucket.1 / count) as u64,
-        up_bps: (bucket.2 / count) as u64,
-        active: bucket.4,
-        queued: bucket.5,
-        down_bytes: bucket.6,
-        up_bytes: bucket.7,
-    }
-}
 
-#[derive(Debug, Default, Deserialize)]
-struct RqbitSessionStats {
-    #[serde(default)]
-    counters: RqbitCounters,
-}
 
-#[derive(Debug, Default, Deserialize)]
-struct RqbitCounters {
-    #[serde(default)]
-    fetched_bytes: u64,
-    #[serde(default)]
-    uploaded_bytes: u64,
-}
 
-/// Poll rqbit and slskd every two seconds, keeping a day live and a week of
-/// minute rollups.
-async fn stats_loop(state: AppState) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let mut previous = std::time::Instant::now();
-    // `None` until the first reading, so a restart does not count every byte
-    // the client has ever fetched as one two-second spike.
-    let mut previous_down: Option<u64> = None;
-    let mut previous_up: Option<u64> = None;
-    // Totals stay monotonic: slskd clears finished transfers, which would
-    // otherwise make the sum drop and the "downloaded" figure fall. A
-    // persisted total wins over a fresh zero after a restart.
-    let persisted = {
-        let live = state.stats.read().await;
-        live.last().map(|sample| (sample.down_bytes, sample.up_bytes))
-    };
-    let (mut total_down, mut total_up) = match persisted {
-        Some(values) => values,
-        None => {
-            let daily = state.stats_daily.read().await;
-            daily
-                .last()
-                .map(|sample| (sample.down_bytes, sample.up_bytes))
-                .unwrap_or((0, 0))
-        }
-    };
-    let mut current_minute: Option<MinuteBucket> = None;
-    let mut last_live_save = std::time::Instant::now();
-    let mut last_daily_save = std::time::Instant::now();
-
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-
-        let mut down = 0u64;
-        let mut up = 0u64;
-        let mut active = 0u32;
-        let mut queued = 0u32;
-
-        if let Ok(response) = client
-            .get(format!("{}/stats", state.config.rqbit_url))
-            .send()
-            .await
-        {
-            if let Ok(stats) = response.json::<RqbitSessionStats>().await {
-                down += stats.counters.fetched_bytes;
-                up += stats.counters.uploaded_bytes;
-            }
-        }
-        if let Ok(response) = client
-            .get(format!("{}/torrents", state.config.rqbit_url))
-            .send()
-            .await
-        {
-            if let Ok(list) = response.json::<RqbitTorrentList>().await {
-                active += list.torrents.len() as u32;
-            }
-        }
-        if let Some(base) = &state.config.soulseek_url {
-            if let Ok(response) = client
-                .get(format!("{base}/api/v0/transfers/downloads"))
-                .send()
-                .await
-            {
-                if let Ok(users) = response.json::<Vec<SlskdUserDownloads>>().await {
-                    for user in users {
-                        for directory in user.directories {
-                            for file in directory.files {
-                                down += file.bytes_transferred;
-                                let state = file
-                                    .state
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase();
-                                if state.contains("inprogress") {
-                                    active += 1;
-                                } else if state.contains("queued") {
-                                    queued += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let elapsed = previous.elapsed().as_secs_f64().max(0.1);
-        previous = std::time::Instant::now();
-        let delta_down = previous_down
-            .map(|seen| down.saturating_sub(seen))
-            .unwrap_or(0);
-        let delta_up = previous_up
-            .map(|seen| up.saturating_sub(seen))
-            .unwrap_or(0);
-        if previous_down.is_none() {
-            total_down = total_down.max(down);
-            total_up = total_up.max(up);
-        } else {
-            total_down = total_down.saturating_add(delta_down);
-            total_up = total_up.saturating_add(delta_up);
-        }
-        let down_bps = (delta_down as f64 / elapsed) as u64;
-        let up_bps = (delta_up as f64 / elapsed) as u64;
-        previous_down = Some(down);
-        previous_up = Some(up);
-
-        let sample = StatSample {
-            t: now_ms(),
-            down_bps,
-            up_bps,
-            active,
-            queued,
-            down_bytes: total_down,
-            up_bytes: total_up,
-        };
-        let sample_t = sample.t;
-
-        {
-            let mut history = state.stats.write().await;
-            history.push(sample.clone());
-            let cutoff = sample_t - STATS_LIVE_RETENTION_MS;
-            while history
-                .first()
-                .map(|entry| entry.t < cutoff)
-                .unwrap_or(false)
-            {
-                history.remove(0);
-            }
-            if history.len() > STATS_LIVE_CAP {
-                let excess = history.len() - STATS_LIVE_CAP;
-                history.drain(0..excess);
-            }
-        }
-
-        // A completed minute becomes one daily point. The partial minute is
-        // not persisted; at most one minute is lost on a restart.
-        let bucket_start = sample_t / 60_000 * 60_000;
-        match current_minute.as_mut() {
-            Some(bucket) if bucket.t == bucket_start => bucket.add(&sample),
-            _ => {
-                if let Some(bucket) = current_minute.take() {
-                    let closed = bucket.finish();
-                    let mut daily = state.stats_daily.write().await;
-                    daily.push(closed);
-                    let cutoff = sample_t - STATS_DAILY_RETENTION_MS;
-                    while daily
-                        .first()
-                        .map(|entry| entry.t < cutoff)
-                        .unwrap_or(false)
-                    {
-                        daily.remove(0);
-                    }
-                    if daily.len() > STATS_DAILY_CAP {
-                        let excess = daily.len() - STATS_DAILY_CAP;
-                        daily.drain(0..excess);
-                    }
-                }
-                current_minute = Some(MinuteBucket::new(bucket_start, &sample));
-            }
-        }
-
-        if last_live_save.elapsed() >= Duration::from_secs(30) {
-            let live = state.stats.read().await.clone();
-            save_stats_file(&state.config.data_dir.join("stats-live.json"), &live).await;
-            last_live_save = std::time::Instant::now();
-        }
-        if last_daily_save.elapsed() >= Duration::from_secs(60) {
-            let daily = state.stats_daily.read().await.clone();
-            save_stats_file(&state.config.data_dir.join("stats-daily.json"), &daily).await;
-            last_daily_save = std::time::Instant::now();
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -4809,35 +3797,7 @@ mod tests {
         assert!(best.title.to_lowercase().contains("flac"));
     }
 
-    #[test]
-    fn dashboard_ranges_are_known_and_default_to_an_hour() {
-        assert_eq!(stats_window_ms(Some("5m")), (300_000, "5m"));
-        assert_eq!(stats_window_ms(Some("30m")), (1_800_000, "30m"));
-        assert_eq!(stats_window_ms(Some("1h")), (3_600_000, "1h"));
-        assert_eq!(stats_window_ms(Some("6h")), (21_600_000, "6h"));
-        assert_eq!(stats_window_ms(Some("24h")), (86_400_000, "24h"));
-        assert_eq!(stats_window_ms(Some("bogus")), (3_600_000, "1h"));
-        assert_eq!(stats_window_ms(None), (3_600_000, "1h"));
-    }
 
-    #[test]
-    fn downsampling_keeps_the_last_totals_and_bounds_the_points() {
-        let samples: Vec<StatSample> = (0..1_000)
-            .map(|index| StatSample {
-                t: index * 2_000,
-                down_bps: index as u64,
-                up_bps: 0,
-                active: 0,
-                queued: 0,
-                down_bytes: index as u64 * 10,
-                up_bytes: 0,
-            })
-            .collect();
-        let out = downsample_stats(samples, 100);
-        assert!(out.len() <= 100);
-        assert_eq!(out.first().unwrap().t, 0);
-        assert_eq!(out.last().unwrap().down_bytes, 999 * 10);
-    }
 
     #[test]
     fn lyrics_prefer_synced_and_skip_an_instrumental() {
@@ -4960,18 +3920,6 @@ mod tests {
     }
 
     #[test]
-    fn account_response_reads_the_username_and_authority() {
-        let account: AccountResponse =
-            serde_json::from_str(r#"{"username":"alice","admin":true}"#).unwrap();
-        assert_eq!(account.username, "alice");
-        assert!(account.admin);
-
-        let ordinary: AccountResponse =
-            serde_json::from_str(r#"{"username":"bob"}"#).unwrap();
-        assert!(!ordinary.admin);
-    }
-
-    #[test]
     fn an_mbid_is_thirty_six_hex_or_hyphen_characters() {
         assert!(is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4e"));
         assert!(!is_valid_mbid("../../etc/passwd"));
@@ -4984,5 +3932,28 @@ mod tests {
             soulseek_key("Sugar33", "@@jcbld\\slsk music\\Techno\\Burial"),
             soulseek_key("Sugar33", "@@jcbld/slsk music/Techno/Burial")
         );
+    }
+
+    #[test]
+    fn soulseek_progress_sums_bytes_and_never_exceeds_the_total() {
+        let file = |size: u64, moved: u64| SlskdFile {
+            filename: "Music/Album/01.flac".to_string(),
+            size,
+            state: None,
+            is_locked: false,
+            bytes_transferred: moved,
+        };
+        let users = vec![SlskdUserDownloads {
+            username: "peer".to_string(),
+            directories: vec![SlskdDirectory {
+                directory: "Music\\Album".to_string(),
+                files: vec![file(100, 80), file(200, 250)],
+            }],
+        }];
+        assert_eq!(
+            soulseek_progress(&users, "peer|Music/Album"),
+            (Some(280), Some(300))
+        );
+        assert_eq!(soulseek_progress(&users, "peer|Elsewhere"), (None, None));
     }
 }
