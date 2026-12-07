@@ -216,6 +216,7 @@ struct AppState {
 struct WorkerJob {
     server_id: String,
     library_root: PathBuf,
+    started: Instant,
 }
 
 /// One dashboard sample: bytes/second over the tunnel, and queue depth.
@@ -3476,6 +3477,10 @@ const RELEASE_CACHE_MAX: usize = 512;
 /// Longest query MusicBrainz is asked; a novel pasted into the box is not a
 /// search, and it would only burn the upstream budget.
 const MAX_SEARCH_CHARS: usize = 200;
+/// A job that has not imported anything in this long is reported failed
+/// rather than heartbeated forever. The server lease alone cannot end it,
+/// because the heartbeat is what keeps the lease alive.
+const WORKER_JOB_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 
 fn token_key(token: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -3897,6 +3902,7 @@ async fn run_worker_job(state: Arc<AppState>, job: WorkerJobClaim) {
                 WorkerJob {
                     server_id: job.id.clone(),
                     library_root: PathBuf::from(&job.library_root),
+                    started: Instant::now(),
                 },
             );
             info!(
@@ -3926,14 +3932,27 @@ async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
         return;
     };
     let base = state.config.waveflow_url.trim_end_matches('/');
-    let ids: Vec<String> = state
+    let jobs: Vec<(String, String, Instant)> = state
         .worker_jobs
         .read()
         .await
-        .values()
-        .map(|job| job.server_id.clone())
+        .iter()
+        .map(|(key, job)| (key.clone(), job.server_id.clone(), job.started))
         .collect();
-    for id in ids {
+    for (key, id, started) in jobs {
+        if started.elapsed() > WORKER_JOB_MAX {
+            state.worker_jobs.write().await.remove(&key);
+            report_worker_status(
+                state,
+                &id,
+                "failed",
+                &[],
+                Some("worker_timeout"),
+                Some("the worker did not import the release in six hours"),
+            )
+            .await;
+            continue;
+        }
         let response = client
             .post(format!(
                 "{base}/api/v2/acquisition/worker/jobs/{id}/heartbeat"
