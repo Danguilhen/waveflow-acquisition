@@ -398,16 +398,8 @@ async fn main() -> Result<()> {
         requests: Arc::new(RwLock::new(load_requests(&config.data_dir))),
     };
 
-    // Sample transfer stats for the admin dashboard.
-    let stats_state = state.clone();
-    tokio::spawn(async move { stats_loop(stats_state).await });
-
-    // A restart in the middle of an acquisition leaves it "acquiring"; pick
-    // it up again instead of stranding the request.
-    let resume_state = Arc::new(state.clone());
-    tokio::spawn(async move { resume_acquiring(resume_state).await });
-
-    // The importer moves finished torrents into the library's folder and asks
+    // The importer moves finished torrents into the library's folder; the
+    // server queues the scan when the worker reports completion.
     // WaveFlow to scan it. Off unless a folder is named, so a sidecar with no
     // library keeps behaving as before.
     if let Some(import_dir) = config.import_dir.clone() {
@@ -433,15 +425,6 @@ async fn main() -> Result<()> {
         .route("/search", get(search))
         .route("/release", get(release))
         .route("/cover", get(cover))
-        .route("/request", post(submit_request))
-        .route("/requests", get(my_requests))
-        .route("/admin/stats", get(admin_stats))
-        .route("/admin/quality", get(get_quality).post(set_quality))
-        .route("/admin/requests", get(admin_requests))
-        .route("/admin/requests/:id/approve", post(approve_request))
-        .route("/admin/requests/:id/refuse", post(refuse_request))
-        .route("/acquire", post(acquire))
-        .route("/torrents", get(list_torrents))
         .with_state(Arc::new(state.clone()));
 
     let addr: SocketAddr = config.listen.parse().with_context(|| {
@@ -456,12 +439,8 @@ async fn main() -> Result<()> {
     info!("rqbit API: {}", config.rqbit_url);
     info!("data dir: {}", config.data_dir.display());
 
-    let shutdown_state = state;
     axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            save_stats(&shutdown_state).await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .context("failed to start HTTP server")?;
 
@@ -1845,6 +1824,11 @@ async fn import_once(
         // `01 - …` flat into the library.
         let downloads_root = state.config.data_dir.join("downloads");
         let quality_key = format!("torrent:{}", torrent.info_hash.to_ascii_lowercase());
+        let job = state.worker_jobs.read().await.get(&quality_key).cloned();
+        let destination_root = job
+            .as_ref()
+            .map(|job| job.library_root.clone())
+            .unwrap_or_else(|| import_dir.clone());
         let default_quality = current_quality(state).await;
         let quality = import_quality_for(state, &quality_key)
             .await
@@ -1864,13 +1848,13 @@ async fn import_once(
                 continue;
             }
             let destination = match source.strip_prefix(&downloads_root) {
-                Ok(under_downloads) => import_dir.join(under_downloads),
+                Ok(under_downloads) => destination_root.join(under_downloads),
                 Err(_) => {
                     let folder = details
                         .name
                         .clone()
                         .unwrap_or_else(|| torrent.info_hash.clone());
-                    import_dir.join(folder).join(&relative)
+                    destination_root.join(folder).join(&relative)
                 }
             };
             let name = source.to_string_lossy();
@@ -1910,8 +1894,8 @@ async fn import_once(
                 "imported {moved} file(s) from torrent {}",
                 torrent.info_hash
             );
-            let key = format!("torrent:{}", torrent.info_hash.to_ascii_lowercase());
-            if let Some(job) = state.worker_jobs.write().await.remove(&key) {
+            if let Some(job) = job {
+                state.worker_jobs.write().await.remove(&quality_key);
                 let paths = relative_paths(&torrent_paths, &job.library_root);
                 report_worker_status(
                     state,
@@ -3361,6 +3345,11 @@ async fn import_soulseek(
             collect_files_sync(&downloads_root, &mut local);
 
             let quality_key = format!("soulseek:{}|{}", user.username, directory.directory);
+            let job = state.worker_jobs.read().await.get(&quality_key).cloned();
+            let destination_root = job
+                .as_ref()
+                .map(|job| job.library_root.clone())
+                .unwrap_or_else(|| import_dir.to_path_buf());
             let default_quality = current_quality(state).await;
             let quality = import_quality_for(state, &quality_key)
                 .await
@@ -3375,7 +3364,7 @@ async fn import_soulseek(
                 if !wanted.contains(&name.to_ascii_lowercase()) {
                     continue;
                 }
-                let destination = import_dir.join(&folder).join(&name);
+                let destination = destination_root.join(&folder).join(&name);
                 if is_lyrics_name(&name) {
                     if !validate_lyrics_file(&path, &state.config.quarantine_dir).await {
                         continue;
@@ -3399,7 +3388,8 @@ async fn import_soulseek(
                 take_import_quality(state, &quality_key).await;
                 moved_any = true;
                 info!("soulseek: imported {moved} file(s) into {folder}");
-                if let Some(job) = state.worker_jobs.write().await.remove(&quality_key) {
+                if let Some(job) = job {
+                    state.worker_jobs.write().await.remove(&quality_key);
                     let paths = relative_paths(&directory_paths, &job.library_root);
                     report_worker_status(
                         state,
