@@ -1,55 +1,35 @@
 use anyhow::{Context, Result};
-use axum::{
-    body::Bytes,
-    extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Json},
-    routing::get,
-    Router,
-};
 use clap::Parser;
-use serde::de::DeserializeOwned;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-/// The listen address for the sidecar's HTTP API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The worker's settings. It only ever calls the WaveFlow server; there is
+/// no inbound HTTP server.
+#[derive(Debug, Clone)]
 struct Config {
-    /// Address to bind the HTTP server to.
-    listen: String,
     /// rqbit HTTP API base URL (default http://127.0.0.1:7778).
     rqbit_url: String,
-    /// Directory for downloads and session state.
+    /// Directory for downloads, staging and session state.
     data_dir: std::path::PathBuf,
-    /// Where finished torrents are filed for the library to scan. `None`
-    /// disables importing: files stay in the download directory.
-    import_dir: Option<std::path::PathBuf>,
-    /// WaveFlow server base URL, for the worker handshake.
+    /// WaveFlow server base URL the worker calls.
     waveflow_url: String,
-    /// How often the importer looks for finished torrents.
+    /// How often a running job checks its downloader for a finished transfer.
     import_interval_secs: u64,
     /// slskd base URL (loopback). `None` when Soulseek is not configured.
     soulseek_url: Option<String>,
     /// Directory ClamAV-quarantined files are moved to.
     quarantine_dir: std::path::PathBuf,
-    /// What an imported file should become when a job does not choose:
-    /// `source`, `flac`, `mp3-320` or `opus-160`.
+    /// Fallback quality when a job payload names none.
     quality: String,
-    /// The token the server uses to call this worker, and this worker uses to
-    /// claim and report jobs. Absent, the worker loop does not start.
-    worker_token: Option<String>,
-    /// How the server's queue names this worker.
-    worker_id: String,
-    /// How often the worker asks the server for an approved job.
-    worker_poll_interval_secs: u64,
+    /// The registered worker's `wfw_` token.
+    worker_token: String,
 }
 
 fn valid_quality(value: &str) -> bool {
@@ -63,138 +43,12 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-async fn current_quality(state: &AppState) -> String {
-    state.quality.read().await.clone()
-}
-
-fn load_import_qualities(data_dir: &std::path::Path) -> HashMap<String, String> {
-    std::fs::read(data_dir.join("imports.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-async fn save_import_qualities(state: &AppState, qualities: &HashMap<String, String>) {
-    let path = state.config.data_dir.join("imports.json");
-    match serde_json::to_vec_pretty(qualities) {
-        Ok(bytes) => {
-            if let Err(error) = tokio::fs::write(&path, bytes).await {
-                warn!("quality: could not save {}: {error}", path.display());
-            }
-        }
-        Err(error) => warn!("quality: could not encode imports: {error}"),
-    }
-}
-
-async fn set_import_quality(state: &AppState, key: String, quality: &str) {
-    let mut qualities = state.import_qualities.write().await;
-    qualities.insert(key, quality.to_string());
-    save_import_qualities(state, &qualities).await;
-}
-
-async fn import_quality_for(state: &AppState, key: &str) -> Option<String> {
-    state.import_qualities.read().await.get(key).cloned()
-}
-
-async fn take_import_quality(state: &AppState, key: &str) {
-    let mut qualities = state.import_qualities.write().await;
-    if qualities.remove(key).is_some() {
-        save_import_qualities(state, &qualities).await;
-    }
-}
-
-/// A fixed-window request counter, keyed by account or client address. It
-/// lives in memory: a restart clears the windows, which is what a limiter's
-/// state is worth.
-#[derive(Debug, Default)]
-struct RateLimiter {
-    windows: HashMap<String, RateWindow>,
-}
-
-#[derive(Debug)]
-struct RateWindow {
-    started: Instant,
-    count: u32,
-}
-
-impl RateLimiter {
-    fn allow(&mut self, key: &str, limit: u32, window: Duration) -> bool {
-        let now = Instant::now();
-        // Keep the map bounded by dropping windows that have expired. The
-        // threshold is generous: one key per account or address in a minute.
-        if self.windows.len() > 1024 {
-            self.windows
-                .retain(|_, entry| now.duration_since(entry.started) < window);
-        }
-        match self.windows.get_mut(key) {
-            Some(entry) if now.duration_since(entry.started) < window => {
-                if entry.count >= limit {
-                    false
-                } else {
-                    entry.count += 1;
-                    true
-                }
-            }
-            Some(entry) => {
-                *entry = RateWindow {
-                    started: now,
-                    count: 1,
-                };
-                true
-            }
-            None => {
-                self.windows.insert(
-                    key.to_owned(),
-                    RateWindow {
-                        started: now,
-                        count: 1,
-                    },
-                );
-                true
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct AppState {
     config: Config,
-    /// Last MusicBrainz results, keyed by query. In-memory only.
-    searches: Arc<RwLock<HashMap<String, Vec<MusicResult>>>>,
-    /// Release-group details already fetched, keyed by mbid.
-    releases: Arc<RwLock<HashMap<String, ReleaseDetail>>>,
-    /// The configured fallback import quality.
-    quality: Arc<RwLock<String>>,
-    /// Quality chosen for a download that has not been imported yet. Keyed by
-    /// `torrent:<infohash>` or `soulseek:<user>|<remote dir>`.
-    import_qualities: Arc<RwLock<HashMap<String, String>>>,
-    /// Cover-image request windows, keyed by client address.
-    rate: Arc<Mutex<RateLimiter>>,
-    /// Server jobs whose download is in flight, keyed by
-    /// `torrent:<infohash>` or `soulseek:<user>|<directory>`.
-    worker_jobs: Arc<RwLock<HashMap<String, WorkerJob>>>,
 }
 
-/// One approved server request this worker has enqueued. The key is what the
-/// importer will see; the server id is what completion is reported against.
-#[derive(Debug, Clone)]
-struct WorkerJob {
-    server_id: String,
-    library_root: PathBuf,
-    started: Instant,
-}
-
-/// One MusicBrainz release group, as the web client presents it. No torrent,
-/// no indexer, no size: the person is choosing a record, and how it is fetched
-/// is the sidecar's business.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MusicResult {
-    mbid: String,
-    title: String,
-    artist: String,
-    year: Option<i32>,
-    kind: Option<String>,
-}
+mod worker;
 
 /// A torrent row from the indexer. Internal: it decides what to grab, never
 /// what the UI shows.
@@ -209,161 +63,99 @@ struct TorrentResult {
     magnet: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SearchParams {
-    q: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CoverParams {
-    mbid: String,
-}
-
-/// The ask UI: a single-page search and acquire interface.
+/// The worker binary.
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
             std::env::var("WAVEFLOW_ACQ_LOG")
-                .unwrap_or_else(|_| "waveflow_acquisition=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "waveflow_acquisition=info".into()),
         ))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
     let cli = Cli::parse();
-    let worker_token = match cli.worker_token_file.as_ref() {
-        Some(path) => {
-            let token = tokio::fs::read_to_string(path)
-                .await
-                .with_context(|| format!("could not read worker token {}", path.display()))?;
-            let token = token.trim().to_owned();
-            if token.is_empty() {
-                anyhow::bail!("worker token file {} is empty", path.display());
-            }
-            Some(token)
-        }
-        None => None,
-    };
+    let token = tokio::fs::read_to_string(&cli.worker_token_file)
+        .await
+        .with_context(|| {
+            format!(
+                "could not read worker token {}",
+                cli.worker_token_file.display()
+            )
+        })?;
+    let token = token.trim().to_owned();
+    if token.is_empty() {
+        anyhow::bail!(
+            "worker token file {} is empty",
+            cli.worker_token_file.display()
+        );
+    }
     let config = Config {
-        listen: cli.listen.clone(),
         rqbit_url: cli.rqbit_url.clone(),
         data_dir: cli.data_dir.clone(),
-        import_dir: cli.import_dir.clone(),
-        waveflow_url: cli.waveflow_url.clone(),
-        import_interval_secs: cli.import_interval_secs,
+        waveflow_url: cli.waveflow_url.trim().trim_end_matches('/').to_owned(),
+        import_interval_secs: cli.import_interval_secs.max(2),
         soulseek_url: {
             let url = cli.soulseek_url.trim().trim_end_matches('/').to_string();
-            if url.is_empty() { None } else { Some(url) }
+            if url.is_empty() {
+                None
+            } else {
+                Some(url)
+            }
         },
         quarantine_dir: cli.data_dir.join("quarantine"),
         quality: if valid_quality(&cli.quality) {
             cli.quality.clone()
         } else {
-            warn!("unknown quality {:?}; using source", cli.quality);
-            "source".to_string()
+            warn!("unknown fallback quality {:?}; using opus-160", cli.quality);
+            "opus-160".to_string()
         },
-        worker_token,
-        worker_id: cli.worker_id.clone(),
-        worker_poll_interval_secs: cli.worker_poll_interval_secs,
+        worker_token: token,
     };
-
-    if cli.transcode_library {
-        if let Some(import_dir) = config.import_dir.clone() {
-            transcode_library(&config, &import_dir).await;
-        } else {
-            warn!("transcode: --transcode-library needs an import directory");
-        }
-        return Ok(());
+    info!(
+        "WaveFlow acquisition worker: server {}, rqbit API {}, data dir {}",
+        config.waveflow_url,
+        config.rqbit_url,
+        config.data_dir.display()
+    );
+    let state = Arc::new(AppState { config });
+    tokio::select! {
+        result = worker::worker_loop(state) => result?,
+        _ = shutdown_signal() => info!("acquisition worker shutting down"),
     }
-
-    if cli.backfill_lyrics {
-        if let Some(import_dir) = config.import_dir.clone() {
-            backfill_lyrics(&config, &import_dir).await;
-        } else {
-            warn!("lyrics: --backfill-lyrics needs an import directory");
-        }
-        return Ok(());
-    }
-
-    let state = AppState {
-        config: config.clone(),
-        searches: Arc::new(RwLock::new(HashMap::new())),
-        releases: Arc::new(RwLock::new(HashMap::new())),
-        quality: Arc::new(RwLock::new(config.quality.clone())),
-        import_qualities: Arc::new(RwLock::new(load_import_qualities(&config.data_dir))),
-        rate: Arc::new(Mutex::new(RateLimiter::default())),
-        worker_jobs: Arc::new(RwLock::new(HashMap::new())),
-    };
-
-    // The importer moves finished torrents into the library's folder; the
-    // server queues the scan when the worker reports completion.
-    // WaveFlow to scan it. Off unless a folder is named, so a sidecar with no
-    // library keeps behaving as before.
-    if let Some(import_dir) = config.import_dir.clone() {
-        info!(
-            "importing finished torrents into {} (every {}s)",
-            import_dir.display(),
-            config.import_interval_secs
-        );
-        let import_state = state.clone();
-        tokio::spawn(async move { import_loop(import_state).await });
-    }
-
-    if config.worker_token.is_some() {
-        info!(
-            "worker mode: claiming jobs from {} as {}",
-            config.waveflow_url, config.worker_id
-        );
-        let worker_state = Arc::new(state.clone());
-        tokio::spawn(async move { worker_loop(worker_state).await });
-    }
-
-    let app = Router::new()
-        .route("/search", get(search))
-        .route("/release", get(release))
-        .route("/cover", get(cover))
-        .with_state(Arc::new(state.clone()));
-
-    let addr: SocketAddr = config.listen.parse().with_context(|| {
-        format!("invalid listen address: {}", config.listen)
-    })?;
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind to {addr}"))?;
-
-    info!("WaveFlow acquisition sidecar listening on {}", addr);
-    info!("rqbit API: {}", config.rqbit_url);
-    info!("data dir: {}", config.data_dir.display());
-
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("failed to start HTTP server")?;
-
     Ok(())
 }
 
 #[derive(Debug, Clone, Parser)]
 struct Cli {
-    #[arg(long, default_value = "127.0.0.1:7779", env = "WAVEFLOW_ACQ_LISTEN")]
-    listen: String,
-
-    #[arg(long, default_value = "http://127.0.0.1:7778", env = "WAVEFLOW_ACQ_RQBIT_URL")]
-    rqbit_url: String,
-
-    #[arg(long, default_value = "/data/waveflow-acquisition", env = "WAVEFLOW_ACQ_DATA_DIR")]
-    data_dir: std::path::PathBuf,
-
-    /// Move finished torrents here and ask WaveFlow to scan it. Unset disables
-    /// importing.
-    #[arg(long, env = "WAVEFLOW_ACQ_IMPORT_DIR")]
-    import_dir: Option<std::path::PathBuf>,
-
-    #[arg(long, default_value = "http://127.0.0.1:4533", env = "WAVEFLOW_ACQ_WAVEFLOW_URL")]
+    /// Base URL of the WaveFlow server this worker calls.
+    #[arg(
+        long = "server-url",
+        alias = "waveflow-url",
+        default_value = "http://127.0.0.1:4533",
+        env = "WAVEFLOW_ACQ_SERVER_URL"
+    )]
     waveflow_url: String,
 
-    #[arg(long = "import-interval", default_value_t = 30, env = "WAVEFLOW_ACQ_IMPORT_INTERVAL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:7778",
+        env = "WAVEFLOW_ACQ_RQBIT_URL"
+    )]
+    rqbit_url: String,
+
+    #[arg(
+        long,
+        default_value = "/data/waveflow-acquisition",
+        env = "WAVEFLOW_ACQ_DATA_DIR"
+    )]
+    data_dir: std::path::PathBuf,
+
+    #[arg(
+        long = "import-interval",
+        default_value_t = 30,
+        env = "WAVEFLOW_ACQ_IMPORT_INTERVAL"
+    )]
     import_interval_secs: u64,
 
     /// slskd base URL (loopback), e.g. http://127.0.0.1:5030. Empty disables
@@ -371,631 +163,16 @@ struct Cli {
     #[arg(long, default_value = "", env = "WAVEFLOW_ACQ_SOULSEEK_URL")]
     soulseek_url: String,
 
-    /// What imported files become: source, flac, mp3-320 or opus-160.
-    #[arg(long, default_value = "source", env = "WAVEFLOW_ACQ_QUALITY")]
+    /// Fallback quality when a server job payload names none: source, flac,
+    /// mp3-320 or opus-160.
+    #[arg(long, default_value = "opus-160", env = "WAVEFLOW_ACQ_QUALITY")]
     quality: String,
 
-    /// Walk the import directory once, transcode every audio file to the
-    /// configured quality, and exit.
-    #[arg(long, env = "WAVEFLOW_ACQ_TRANSCODE_LIBRARY")]
-    transcode_library: bool,
-
-    /// Walk the import directory once, fetch any missing lyrics through the
-    /// VPN, ask WaveFlow to scan, then exit. Used to backfill a library.
-    #[arg(long, env = "WAVEFLOW_ACQ_BACKFILL_LYRICS")]
-    backfill_lyrics: bool,
-
-    /// File with the worker token shared with the WaveFlow server. Without it
-    /// the sidecar still serves its older HTTP API, but claims no jobs.
+    /// File holding the registered worker token from the WaveFlow
+    /// administrative panel or /api/v2/admin/workers.
     #[arg(long, env = "WAVEFLOW_ACQ_WORKER_TOKEN_FILE")]
-    worker_token_file: Option<std::path::PathBuf>,
-
-    #[arg(long, default_value = "waveflow-acquisition", env = "WAVEFLOW_ACQ_WORKER_ID")]
-    worker_id: String,
-
-    #[arg(long = "worker-poll-interval", default_value_t = 10, env = "WAVEFLOW_ACQ_WORKER_POLL_INTERVAL")]
-    worker_poll_interval_secs: u64,
+    worker_token_file: std::path::PathBuf,
 }
-
-/// GET / — the local ask UI.
-/// GET /search?q= — resolve a query to MusicBrainz release groups.
-async fn search(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<SearchParams>,
-) -> Result<Json<Vec<MusicResult>>, StatusCode> {
-    // The server is the only caller and presents the worker token. There is
-    // no user session on this service.
-    require_worker(&state.config, &headers)?;
-
-    let q = params.q.trim().to_string();
-    if q.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
-    if q.chars().count() > MAX_SEARCH_CHARS {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    // Check the in-memory cache first.
-    {
-        let cache = state.searches.read().await;
-        if let Some(results) = cache.get(&q) {
-            return Ok(Json(results.clone()));
-        }
-    }
-
-    let results = match search_musicbrainz(&q).await {
-        Ok(results) => results,
-        Err(err) => {
-            // A 503, a timeout or any other failure is not "nothing was
-            // found": do not remember it as an empty answer. The next search
-            // must be allowed to ask again.
-            warn!("MusicBrainz search failed for {q:?}: {err}");
-            return Ok(Json(Vec::new()));
-        }
-    };
-
-    // Successful answers are cached; successful empty answers are not, so a
-    // query that MusicBrainz had not indexed yet is retried next time.
-    if !results.is_empty() {
-        let mut cache = state.searches.write().await;
-        insert_capped(&mut cache, q.clone(), results.clone(), SEARCH_CACHE_MAX);
-    }
-    Ok(Json(results))
-}
-
-/// GET /cover?mbid= — proxy a release group's front cover, so the browser only
-/// ever talks to WaveFlow's own origin (the fetch to Cover Art Archive rides
-/// the sidecar's tunnel).
-async fn cover(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<CoverParams>,
-) -> Result<impl IntoResponse, StatusCode> {
-    require_worker(&state.config, &headers)?;
-    // The server forwards the viewer's address; covers are limited per
-    // address as well as by the worker token.
-    if !allow_request(
-        &state,
-        format!("cover:{}", client_ip(&headers)),
-        COVER_RATE_LIMIT,
-    )
-    .await
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    if !is_valid_mbid(&params.mbid) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(MUSICBRAINZ_USER_AGENT)
-        .build()
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let url = format!(
-        "https://coverartarchive.org/release-group/{}/front-250",
-        params.mbid
-    );
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !response.status().is_success() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-    let bytes: Bytes = response
-        .bytes()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let mut headers = header::HeaderMap::new();
-    if let Ok(value) = content_type.parse() {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
-    if let Ok(value) = "public, max-age=86400".parse() {
-        headers.insert(header::CACHE_CONTROL, value);
-    }
-    Ok((headers, bytes))
-}
-
-/// A MusicBrainz release-group search answer, reduced to what we present.
-#[derive(Debug, Deserialize)]
-struct MbResponse {
-    #[serde(rename = "release-groups", default)]
-    release_groups: Vec<MbReleaseGroup>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbReleaseGroup {
-    id: String,
-    title: String,
-    #[serde(rename = "primary-type")]
-    primary_type: Option<String>,
-    #[serde(rename = "secondary-types", default)]
-    secondary_types: Vec<String>,
-    #[serde(rename = "first-release-date")]
-    first_release_date: Option<String>,
-    #[serde(rename = "artist-credit", default)]
-    artist_credit: Vec<MbArtistCredit>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbArtistCredit {
-    name: String,
-}
-
-/// A recording search result. `releases` carries the release group each
-/// recording appears on, which is how a track query reaches an album.
-#[derive(Debug, Deserialize)]
-struct MbRecordingResponse {
-    #[serde(default)]
-    recordings: Vec<MbRecording>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbRecording {
-    #[serde(default)]
-    #[allow(dead_code)]
-    title: String,
-    #[serde(rename = "artist-credit", default)]
-    artist_credit: Vec<MbArtistCredit>,
-    #[serde(default)]
-    releases: Vec<MbRecordingRelease>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbRecordingRelease {
-    #[serde(default, rename = "release-group")]
-    release_group: Option<MbRecordingReleaseGroup>,
-    #[serde(default)]
-    date: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbRecordingReleaseGroup {
-    id: String,
-    title: String,
-    #[serde(rename = "primary-type")]
-    primary_type: Option<String>,
-    #[serde(rename = "secondary-types", default)]
-    secondary_types: Vec<String>,
-    #[serde(rename = "first-release-date")]
-    first_release_date: Option<String>,
-    #[serde(rename = "artist-credit", default)]
-    artist_credit: Vec<MbArtistCredit>,
-}
-
-/// MusicBrainz asks clients to identify themselves and to send at most one
-/// request a second. Both are honoured here.
-const MUSICBRAINZ_USER_AGENT: &str =
-    "WaveFlow-Acquisition/0.1.0 (https://github.com/Danguilhen/waveflow-acquisition)";
-static MB_LAST_REQUEST: OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>> = OnceLock::new();
-
-/// Wait until at least 1.1 s have passed since the last MusicBrainz call.
-async fn musicbrainz_throttle() {
-    let gate = MB_LAST_REQUEST.get_or_init(|| tokio::sync::Mutex::new(None));
-    let mut last = gate.lock().await;
-    if let Some(previous) = *last {
-        let since = previous.elapsed();
-        let spacing = Duration::from_millis(1100);
-        if since < spacing {
-            tokio::time::sleep(spacing - since).await;
-        }
-    }
-    *last = Some(std::time::Instant::now());
-}
-
-/// Ask MusicBrainz for release groups matching `query`, and fall back to
-/// recording search when the query names a track rather than an album.
-async fn search_musicbrainz(query: &str) -> Result<Vec<MusicResult>> {
-    let client = musicbrainz_client()?;
-    let mut results = Vec::new();
-    let mut direct_error = None;
-    match search_release_groups(&client, query).await {
-        Ok(groups) => results = groups,
-        Err(error) => direct_error = Some(error),
-    }
-
-    let strong = results.iter().any(|result| search_matches(result, query));
-    if results.is_empty() || !strong {
-        match search_recordings(&client, query).await {
-            Ok(recordings) => {
-                // When the release-group search did not carry the query as an
-                // album title, its rows are the wrong records ("Sadness" for a
-                // query naming "Sadness Guide"). Put the albums the recordings
-                // point at first, then what the direct search found.
-                let mut merged = recording_results(recordings);
-                let mut seen: HashSet<String> =
-                    merged.iter().map(|result| result.mbid.clone()).collect();
-                for result in results {
-                    if seen.insert(result.mbid.clone()) {
-                        merged.push(result);
-                    }
-                }
-                results = merged;
-            }
-            Err(error) => {
-                warn!("MusicBrainz recording search failed for {query:?}: {error}");
-                if results.is_empty() {
-                    if let Some(original) = direct_error {
-                        return Err(original);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    if results.is_empty() {
-        if let Some(original) = direct_error {
-            return Err(original);
-        }
-    }
-    results.truncate(25);
-    Ok(results)
-}
-
-async fn search_release_groups(
-    client: &reqwest::Client,
-    query: &str,
-) -> Result<Vec<MusicResult>> {
-    let url = format!(
-        "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=25",
-        urlencoding(query)
-    );
-    let body: MbResponse = musicbrainz_get(client, &url).await?;
-    Ok(body
-        .release_groups
-        .into_iter()
-        .map(|group| {
-            music_result(
-                &group.id,
-                &group.title,
-                group.primary_type,
-                group.secondary_types,
-                group.first_release_date,
-                &group.artist_credit,
-            )
-        })
-        .collect())
-}
-
-async fn search_recordings(
-    client: &reqwest::Client,
-    query: &str,
-) -> Result<Vec<MbRecording>> {
-    let url = format!(
-        "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=25&inc=releases+release-groups+artist-credits",
-        urlencoding(query)
-    );
-    let body: MbRecordingResponse = musicbrainz_get(client, &url).await?;
-    Ok(body.recordings)
-}
-
-/// The release groups a recording search points at, oldest first as the API
-/// returned them. Dedupe by release-group id; a recording can appear on a
-/// dozen compilations.
-fn recording_results(recordings: Vec<MbRecording>) -> Vec<MusicResult> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut results = Vec::new();
-    for recording in recordings {
-        for release in recording.releases {
-            let MbRecordingRelease {
-                release_group,
-                date,
-            } = release;
-            let Some(group) = release_group else {
-                continue;
-            };
-            if !seen.insert(group.id.clone()) {
-                continue;
-            }
-            let credits = if group.artist_credit.is_empty() {
-                &recording.artist_credit
-            } else {
-                &group.artist_credit
-            };
-            let first_release_date = group.first_release_date.clone().or(date);
-            results.push(music_result(
-                &group.id,
-                &group.title,
-                group.primary_type,
-                group.secondary_types,
-                first_release_date,
-                credits,
-            ));
-        }
-    }
-    results
-}
-
-fn music_result(
-    id: &str,
-    title: &str,
-    primary_type: Option<String>,
-    secondary_types: Vec<String>,
-    first_release_date: Option<String>,
-    artist_credit: &[MbArtistCredit],
-) -> MusicResult {
-    let artist = artist_credit
-        .iter()
-        .map(|credit| credit.name.trim())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let year = first_release_date
-        .as_deref()
-        .and_then(|date| date.get(0..4))
-        .and_then(|year| year.parse::<i32>().ok());
-    let kind = primary_type.map(|primary| {
-        if secondary_types.is_empty() {
-            primary
-        } else {
-            format!("{primary} · {}", secondary_types.join(", "))
-        }
-    });
-    MusicResult {
-        mbid: id.to_string(),
-        title: title.to_string(),
-        artist: if artist.is_empty() {
-            "Unknown artist".to_string()
-        } else {
-            artist
-        },
-        year,
-        kind,
-    }
-}
-
-/// Whether one of the direct release-group results already carries the query
-/// as an album title. If not, the query is probably a track title and the
-/// recording fallback is worth a request.
-fn search_matches(result: &MusicResult, query: &str) -> bool {
-    let query = normalize(query);
-    if query.is_empty() {
-        return false;
-    }
-    let haystack = normalize(&format!("{} {}", result.artist, result.title));
-    haystack.contains(&query)
-        || query
-            .split_whitespace()
-            .all(|token| haystack.contains(token))
-}
-
-/// A MusicBrainz mbid is a lowercase hex UUID.
-fn is_valid_mbid(value: &str) -> bool {
-    value.len() == 36
-        && value
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
-}
-
-fn musicbrainz_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(MUSICBRAINZ_USER_AGENT)
-        .build()?)
-}
-
-/// A MusicBrainz GET that honours the rate gate and retries load-shedding
-/// (503/429) a few times with a two-second gap.
-async fn musicbrainz_get<T: DeserializeOwned>(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<T> {
-    let mut last_status = None;
-    for attempt in 0..4 {
-        musicbrainz_throttle().await;
-        let response = client
-            .get(url)
-            .header("accept", "application/json")
-            .send()
-            .await?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response.json().await?);
-        }
-        if (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
-            && attempt < 3
-        {
-            last_status = Some(status);
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        anyhow::bail!("MusicBrainz returned {status}");
-    }
-    anyhow::bail!("MusicBrainz stayed busy ({last_status:?})")
-}
-
-#[derive(Debug, Deserialize)]
-struct ReleaseParams {
-    mbid: String,
-}
-
-/// A release group with its tracklist, as the details dialog shows it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReleaseDetail {
-    mbid: String,
-    title: String,
-    artist: String,
-    year: Option<i32>,
-    kind: Option<String>,
-    tracks: Vec<ReleaseTrack>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReleaseTrack {
-    position: i64,
-    title: String,
-    length_ms: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbReleaseGroupDetail {
-    id: String,
-    title: String,
-    #[serde(rename = "primary-type")]
-    primary_type: Option<String>,
-    #[serde(rename = "secondary-types", default)]
-    secondary_types: Vec<String>,
-    #[serde(rename = "first-release-date")]
-    first_release_date: Option<String>,
-    #[serde(rename = "artist-credit", default)]
-    artist_credit: Vec<MbArtistCredit>,
-    #[serde(default)]
-    releases: Vec<MbReleaseLite>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbReleaseLite {
-    id: String,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    date: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbReleaseRecordings {
-    #[serde(default)]
-    media: Vec<MbMedium>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbMedium {
-    #[serde(default)]
-    tracks: Vec<MbTrack>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MbTrack {
-    #[serde(default)]
-    position: Option<i64>,
-    title: String,
-    #[serde(default)]
-    length: Option<i64>,
-}
-
-/// GET /release?mbid= — a release group's metadata and tracklist.
-async fn release(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<ReleaseParams>,
-) -> Result<Json<ReleaseDetail>, StatusCode> {
-    require_worker(&state.config, &headers)?;
-
-    if !is_valid_mbid(&params.mbid) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if let Some(cached) = state.releases.read().await.get(&params.mbid).cloned() {
-        return Ok(Json(cached));
-    }
-    let client = musicbrainz_client().map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let detail = fetch_release_detail(&client, &params.mbid)
-        .await
-        .map_err(|error| {
-            warn!("release {} failed: {error}", params.mbid);
-            StatusCode::BAD_GATEWAY
-        })?;
-    {
-        let mut cache = state.releases.write().await;
-        insert_capped(&mut cache, params.mbid.clone(), detail.clone(), RELEASE_CACHE_MAX);
-    }
-    Ok(Json(detail))
-}
-
-async fn fetch_release_detail(
-    client: &reqwest::Client,
-    mbid: &str,
-) -> Result<ReleaseDetail> {
-    info!("acquire: musicbrainz release-group {mbid}");
-    let url = format!(
-        "https://musicbrainz.org/ws/2/release-group/{mbid}?inc=releases+artist-credits&fmt=json"
-    );
-    let group: MbReleaseGroupDetail = musicbrainz_get(client, &url).await?;
-    info!("acquire: musicbrainz release-group {mbid} answered");
-
-    // Prefer an official edition; otherwise the first the provider lists.
-    let chosen = group
-        .releases
-        .iter()
-        .find(|release| {
-            release
-                .status
-                .as_deref()
-                .map(|status| status.eq_ignore_ascii_case("official"))
-                .unwrap_or(false)
-                && release.date.is_some()
-        })
-        .or_else(|| group.releases.first());
-
-    let mut tracks = Vec::new();
-    if let Some(edition) = chosen {
-        let recordings_url = format!(
-            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artist-credits&fmt=json",
-            edition.id
-        );
-        info!("acquire: musicbrainz recordings for {}", edition.id);
-        if let Ok(recordings) =
-            musicbrainz_get::<MbReleaseRecordings>(client, &recordings_url).await
-        {
-            info!("acquire: musicbrainz recordings for {} answered", edition.id);
-            let mut counter = 1i64;
-            for medium in recordings.media {
-                for track in medium.tracks {
-                    let position = track.position.unwrap_or(counter);
-                    tracks.push(ReleaseTrack {
-                        position,
-                        title: track.title,
-                        length_ms: track.length,
-                    });
-                    counter += 1;
-                }
-            }
-        }
-    }
-
-    let artist = group
-        .artist_credit
-        .iter()
-        .map(|credit| credit.name.trim())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let year = group
-        .first_release_date
-        .as_deref()
-        .and_then(|date| date.get(0..4))
-        .and_then(|year| year.parse::<i32>().ok());
-    let kind = group.primary_type.map(|primary| {
-        if group.secondary_types.is_empty() {
-            primary
-        } else {
-            format!("{primary} · {}", group.secondary_types.join(", "))
-        }
-    });
-
-    Ok(ReleaseDetail {
-        mbid: group.id,
-        title: group.title,
-        artist: if artist.is_empty() {
-            "Unknown artist".to_string()
-        } else {
-            artist
-        },
-        year,
-        kind,
-        tracks,
-    })
-}
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcquireOutcome {
@@ -1011,32 +188,21 @@ async fn try_acquire(
     state: &AppState,
     artist: &str,
     title: &str,
-    mbid: Option<&str>,
-    query: Option<&str>,
-    quality: Option<&str>,
+    expected_tracks: Option<usize>,
+    track_titles: &[String],
+    _quality: &str,
 ) -> Result<AcquireOutcome, StatusCode> {
-    let quality = match quality {
-        Some(quality) if valid_quality(quality) => quality.to_string(),
-        _ => current_quality(state).await,
-    };
-    info!("acquire: {artist} - {title}: resolving track count");
-    let expectation = release_expectation(state, mbid).await;
-    let expected_tracks = expectation.as_ref().map(|release| release.count);
-    let track_titles: &[String] = expectation
-        .as_ref()
-        .map(|release| release.track_titles.as_slice())
-        .unwrap_or(&[]);
     info!("acquire: {artist} - {title}: expected tracks {expected_tracks:?}");
 
     info!("acquire: {artist} - {title}: searching torrents");
-    let torrent = find_release(artist, title, query).await;
+    let torrent = find_release(artist, title, None).await;
     info!(
         "acquire: {artist} - {title}: torrent result {:?}",
         torrent.as_ref().map(|row| row.title.clone())
     );
     if let Some(chosen) = torrent {
         if let Some(magnet) = chosen.magnet {
-            match add_torrent(state, magnet, &quality).await {
+            match add_torrent(state, magnet).await {
                 Ok(key) => return Ok(AcquireOutcome::Acquired(key)),
                 Err(status) => warn!(
                     "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
@@ -1057,7 +223,7 @@ async fn try_acquire(
             artist,
             title,
             expected_tracks,
-            query,
+            None,
             track_titles,
         )
         .await
@@ -1070,7 +236,6 @@ async fn try_acquire(
             );
             if enqueue_soulseek(&client, &base, &pick).await {
                 let key = soulseek_key(&pick.username, &pick.remote_dir);
-                set_import_quality(state, key.clone(), &quality).await;
                 info!("soulseek: enqueued a release into {}", pick.folder);
                 return Ok(AcquireOutcome::Acquired(key));
             }
@@ -1079,54 +244,6 @@ async fn try_acquire(
     }
 
     Ok(AcquireOutcome::NotFound)
-}
-
-/// What a release should look like on disk: how many tracks, and their
-/// titles. The titles confirm a folder whose own album name differs.
-#[derive(Debug, Clone)]
-struct ReleaseExpectation {
-    count: usize,
-    track_titles: Vec<String>,
-}
-
-async fn release_expectation(
-    state: &AppState,
-    mbid: Option<&str>,
-) -> Option<ReleaseExpectation> {
-    let mbid = mbid.filter(|mbid| is_valid_mbid(mbid))?;
-    if let Some(cached) = state.releases.read().await.get(mbid) {
-        info!("acquire: track count for {mbid} from cache");
-        return Some(expectation_from_detail(cached));
-    }
-    info!("acquire: fetching track count for {mbid}");
-    let client = musicbrainz_client().ok()?;
-    match fetch_release_detail(&client, mbid).await {
-        Ok(detail) => {
-            info!("acquire: track count for {mbid}: {}", detail.tracks.len());
-            let expectation = expectation_from_detail(&detail);
-            state
-                .releases
-                .write()
-                .await
-                .insert(mbid.to_string(), detail);
-            Some(expectation)
-        }
-        Err(error) => {
-            warn!("acquire: track count for {mbid} failed: {error}");
-            None
-        }
-    }
-}
-
-fn expectation_from_detail(detail: &ReleaseDetail) -> ReleaseExpectation {
-    ReleaseExpectation {
-        count: detail.tracks.len(),
-        track_titles: detail
-            .tracks
-            .iter()
-            .map(|track| track.title.clone())
-            .collect(),
-    }
 }
 
 /// Hand a magnet to rqbit. rqbit reads it as the request body, not JSON.
@@ -1146,11 +263,7 @@ fn infohash_from_magnet(magnet: &str) -> Option<String> {
 /// magnet. rqbit's magnet add waits for metadata, and with DHT off and the
 /// public trackers unreachable through the tunnel that wait never ends. The
 /// `.torrent` file already carries the metadata, so rqbit accepts it at once.
-async fn add_torrent(
-    state: &AppState,
-    magnet: String,
-    quality: &str,
-) -> Result<String, StatusCode> {
+async fn add_torrent(state: &AppState, magnet: String) -> Result<String, StatusCode> {
     let hash = infohash_from_magnet(&magnet).ok_or(StatusCode::BAD_REQUEST)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -1167,7 +280,10 @@ async fn add_torrent(
             StatusCode::BAD_GATEWAY
         })?;
     if !response.status().is_success() {
-        warn!("torrent file fetch for {hash} returned {}", response.status());
+        warn!(
+            "torrent file fetch for {hash} returned {}",
+            response.status()
+        );
         return Err(StatusCode::BAD_GATEWAY);
     }
     let bytes = response.bytes().await.map_err(|error| {
@@ -1175,7 +291,10 @@ async fn add_torrent(
         StatusCode::BAD_GATEWAY
     })?;
     if bytes.len() < 100 || bytes.len() > 16 * 1024 * 1024 || !bytes.starts_with(b"d") {
-        warn!("torrent file for {hash} is not a torrent ({} bytes)", bytes.len());
+        warn!(
+            "torrent file for {hash} is not a torrent ({} bytes)",
+            bytes.len()
+        );
         return Err(StatusCode::BAD_GATEWAY);
     }
 
@@ -1196,9 +315,7 @@ async fn add_torrent(
     }
 
     info!("acquired a release for a request");
-    let key = format!("torrent:{}", hash.to_ascii_lowercase());
-    set_import_quality(state, key.clone(), quality).await;
-    Ok(key)
+    Ok(format!("torrent:{}", hash.to_ascii_lowercase()))
 }
 
 /// Find the best indexer row for a release, trying a few query shapes.
@@ -1213,7 +330,11 @@ async fn find_release(artist: &str, title: &str, query: Option<&str>) -> Option<
     let hint_tokens = query.map(significant_tokens).unwrap_or_default();
 
     let mut queries: Vec<String> = Vec::new();
-    queries.push(format!("{artist_norm} {}", title_tokens.join(" ")).trim().to_string());
+    queries.push(
+        format!("{artist_norm} {}", title_tokens.join(" "))
+            .trim()
+            .to_string(),
+    );
     if !hint_tokens.is_empty() {
         queries.push(
             format!("{artist_norm} {}", hint_tokens.join(" "))
@@ -1222,7 +343,12 @@ async fn find_release(artist: &str, title: &str, query: Option<&str>) -> Option<
         );
     }
     if title_tokens.len() > 1 {
-        let short = title_tokens.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+        let short = title_tokens
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
         queries.push(format!("{artist_norm} {short}").trim().to_string());
     }
     queries.push(artist_norm.clone());
@@ -1348,7 +474,6 @@ fn first_token(value: &str) -> String {
         .to_string()
 }
 
-
 /// Public trackers kept in the magnet for an indexer row that names none.
 const PUBLIC_TRACKERS: [&str; 5] = [
     "udp://tracker.opentrackr.org:1337/announce",
@@ -1374,10 +499,7 @@ async fn search_indexers(q: &str) -> Result<Vec<TorrentResult>> {
     // apibay's category filter is unreliable: `cat=100` answered nothing for
     // artists whose albums are plainly there, while `cat=0` found them. Ask
     // for everything and keep the audio categories (100–199) ourselves.
-    let url = format!(
-        "https://apibay.org/q.php?q={}&cat=0",
-        urlencoding(q)
-    );
+    let url = format!("https://apibay.org/q.php?q={}&cat=0", urlencoding(q));
     let res = client.get(&url).send().await?;
     if !res.status().is_success() {
         anyhow::bail!("apibay returned {}", res.status());
@@ -1511,209 +633,27 @@ struct RqbitFile {
     included: bool,
 }
 
-
-/// Poll rqbit forever, filing each finished torrent and rescanning the library.
-async fn import_loop(state: AppState) {
-    let Some(import_dir) = state.config.import_dir.clone() else {
-        return;
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    // Torrents already filed this run. A torrent is forgotten from rqbit after
-    // its files move, so this only guards the window between moving and
-    // forgetting; across restarts the rqbit list is the source of truth.
-    let mut imported: HashSet<String> = HashSet::new();
-    let interval = state.config.import_interval_secs.max(5);
-
-    loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-        if let Err(error) = import_once(&client, &state, &import_dir, &mut imported).await {
-            warn!("torrent import pass failed: {error}");
-        }
-        if state.config.soulseek_url.is_some() {
-            if let Err(error) = import_soulseek(&client, &state, &import_dir).await {
-                warn!("soulseek import pass failed: {error}");
-            }
-        }
-        // The server queues the scan when the worker reports `completed`.
-    }
-}
-
-/// One pass: file every finished torrent, returning whether anything moved.
-async fn import_once(
-    client: &reqwest::Client,
-    state: &AppState,
-    import_dir: &PathBuf,
-    imported: &mut HashSet<String>,
-) -> Result<bool> {
-    let list_url = format!("{}/torrents", state.config.rqbit_url);
-    let list: RqbitTorrentList = client
-        .get(&list_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let mut moved_any = false;
-    let mut imported_paths: Vec<PathBuf> = Vec::new();
-    for torrent in list.torrents {
-        if imported.contains(&torrent.info_hash) {
-            continue;
-        }
-
-        let stats_url = format!(
-            "{}/torrents/{}/stats/v1",
-            state.config.rqbit_url, torrent.info_hash
-        );
-        let stats: RqbitStats = match client.get(&stats_url).send().await {
-            Ok(response) => match response.error_for_status() {
-                Ok(response) => match response.json().await {
-                    Ok(stats) => stats,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            },
-            Err(_) => continue,
-        };
-        if !stats.finished || stats.state == "error" {
-            continue;
-        }
-
-        let details_url = format!("{}/torrents/{}", state.config.rqbit_url, torrent.info_hash);
-        let details: RqbitDetails = client
-            .get(&details_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        // Stop writing before taking the files away from under it.
-        let _ = client
-            .post(format!(
-                "{}/torrents/{}/pause",
-                state.config.rqbit_url, torrent.info_hash
-            ))
-            .send()
-            .await;
-
-        // The importer files a torrent under the folder it was downloaded into
-        // (usually the album name), by keeping its path relative to the
-        // downloads root. Using rqbit's `output_folder` as the base would drop
-        // that folder — it already contains it — and scatter every album's
-        // `01 - …` flat into the library.
-        let downloads_root = state.config.data_dir.join("downloads");
-        let quality_key = format!("torrent:{}", torrent.info_hash.to_ascii_lowercase());
-        let job = state.worker_jobs.read().await.get(&quality_key).cloned();
-        let destination_root = job
-            .as_ref()
-            .map(|job| job.library_root.clone())
-            .unwrap_or_else(|| import_dir.clone());
-        let default_quality = current_quality(state).await;
-        let quality = import_quality_for(state, &quality_key)
-            .await
-            .unwrap_or(default_quality);
-        let mut moved = 0u32;
-        let mut torrent_paths: Vec<PathBuf> = Vec::new();
-        for file in &details.files {
-            if !file.included {
-                continue;
-            }
-            let relative: PathBuf = file.components.iter().collect();
-            if relative.as_os_str().is_empty() {
-                continue;
-            }
-            let source = PathBuf::from(&details.output_folder).join(&relative);
-            if !source.exists() {
-                continue;
-            }
-            let destination = match source.strip_prefix(&downloads_root) {
-                Ok(under_downloads) => destination_root.join(under_downloads),
-                Err(_) => {
-                    let folder = details
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| torrent.info_hash.clone());
-                    destination_root.join(folder).join(&relative)
-                }
-            };
-            let name = source.to_string_lossy();
-            if is_lyrics_name(&name) {
-                if !validate_lyrics_file(&source, &state.config.quarantine_dir).await {
-                    continue;
-                }
-                if move_file(&source, &destination).await {
-                    moved += 1;
-                }
-                continue;
-            }
-            if !validate_staged(&source, &state.config.quarantine_dir).await {
-                continue;
-            }
-            if let Some(filed) = import_audio(&source, &destination, &quality).await {
-                moved += 1;
-                torrent_paths.push(filed.clone());
-                imported_paths.push(filed);
-            }
-        }
-
-        if moved > 0 {
-            // Keep the torrent's row out of the way; its files have left the
-            // download folder, so it can no longer seed them.
-            let _ = client
-                .post(format!(
-                    "{}/torrents/{}/forget",
-                    state.config.rqbit_url, torrent.info_hash
-                ))
-                .send()
-                .await;
-            take_import_quality(state, &quality_key).await;
-            imported.insert(torrent.info_hash.clone());
-            moved_any = true;
-            info!(
-                "imported {moved} file(s) from torrent {}",
-                torrent.info_hash
-            );
-            if let Some(job) = job {
-                state.worker_jobs.write().await.remove(&quality_key);
-                let paths = relative_paths(&torrent_paths, &job.library_root);
-                report_worker_status(
-                    state,
-                    &job.server_id,
-                    "completed",
-                    &paths,
-                    None,
-                    None,
-                )
-                .await;
-            }
-        }
-    }
-
-    if !imported_paths.is_empty() {
-        prefetch_lyrics(&state.config, &imported_paths).await;
-    }
-    Ok(moved_any)
-}
-
-
 // ---------------------------------------------------------------------------
 // Safety: only real, ClamAV-clean audio ever enters the library
 // ---------------------------------------------------------------------------
 
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "alac", "ape", "wv", "aiff", "aif", "wav", "mp3", "m4a", "aac", "ogg", "oga",
-    "opus", "dsf", "dff", "wma", "mpc",
+    "flac", "alac", "ape", "wv", "aiff", "aif", "wav", "mp3", "m4a", "aac", "ogg", "oga", "opus",
+    "dsf", "dff", "wma", "mpc",
 ];
 const FORBIDDEN_EXTENSIONS: &[&str] = &[
-    "exe", "scr", "bat", "cmd", "com", "msi", "vbs", "js", "jse", "jar", "ps1", "dll", "sh",
-    "bin", "app", "apk", "iso", "img", "dmg", "lnk", "reg", "pif", "hta", "cpl", "wsf",
+    "exe", "scr", "bat", "cmd", "com", "msi", "vbs", "js", "jse", "jar", "ps1", "dll", "sh", "bin",
+    "app", "apk", "iso", "img", "dmg", "lnk", "reg", "pif", "hta", "cpl", "wsf",
 ];
 const FORBIDDEN_TOKENS: &[&str] = &[
-    "keygen", "crack", "serial", "warez", "password", "passwd", "activator", "patcher",
+    "keygen",
+    "crack",
+    "serial",
+    "warez",
+    "password",
+    "passwd",
+    "activator",
+    "patcher",
     "keymaker",
 ];
 
@@ -1922,10 +862,13 @@ async fn transcode_file(
 
     let tmp = parent.join(format!(".waveflow-{}.tmp", now_ms()));
     let mut command = tokio::process::Command::new("ffmpeg");
-    command
-        .args(["-v", "error", "-y", "-i"])
-        .arg(source)
-        .args(["-map", "0:a:0", "-map_metadata", "0", "-vn"]);
+    command.args(["-v", "error", "-y", "-i"]).arg(source).args([
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "0",
+        "-vn",
+    ]);
     match quality {
         "opus-160" => {
             command.args([
@@ -1956,7 +899,10 @@ async fn transcode_file(
     }
     if !has_audio_stream(&tmp).await || !clamav_clean(&tmp).await.unwrap_or(false) {
         let _ = tokio::fs::remove_file(&tmp).await;
-        warn!("transcode: output invalid or infected for {}", source.display());
+        warn!(
+            "transcode: output invalid or infected for {}",
+            source.display()
+        );
         return false;
     }
     if let Err(error) = tokio::fs::rename(&tmp, destination).await {
@@ -1995,15 +941,11 @@ async fn import_audio(
         _ => true,
     };
     if already_target {
-        return move_file(source, &destination)
-            .await
-            .then_some(destination);
+        return move_file(source, &destination).await.then_some(destination);
     }
     if target_ext.is_none() {
         // A lossy source cannot become FLAC; keep it rather than upconvert.
-        return move_file(source, &destination)
-            .await
-            .then_some(destination);
+        return move_file(source, &destination).await.then_some(destination);
     }
     if !transcode_file(source, &destination, quality).await {
         return None;
@@ -2012,101 +954,6 @@ async fn import_audio(
     Some(destination)
 }
 
-#[derive(Debug, Serialize)]
-struct TranscodeEntry {
-    path: String,
-    before_bytes: u64,
-    after_bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct TranscodeReport {
-    quality: String,
-    before_bytes: u64,
-    after_bytes: u64,
-    saved_bytes: u64,
-    entries: Vec<TranscodeEntry>,
-}
-
-/// One-off migration: transcode every audio file under `dir` to the active
-/// quality, delete the originals, and write a before/after report.
-async fn transcode_library(config: &Config, dir: &std::path::Path) {
-    let quality = config.quality.clone();
-    if quality != "opus-160" && quality != "mp3-320" {
-        warn!(
-            "transcode: active quality is {quality:?}; nothing to do (use opus-160 or mp3-320)"
-        );
-        return;
-    }
-    let mut files = Vec::new();
-    collect_files_sync(dir, &mut files);
-    let mut report = TranscodeReport {
-        quality: quality.clone(),
-        before_bytes: 0,
-        after_bytes: 0,
-        saved_bytes: 0,
-        entries: Vec::new(),
-    };
-    for path in files {
-        let name = path.to_string_lossy();
-        if !is_audio_name(&name) || is_forbidden_name(&name) {
-            continue;
-        }
-        if extension_of(&name) == "opus" && quality == "opus-160" {
-            continue;
-        }
-        let target = path.with_extension(match quality.as_str() {
-            "opus-160" => "opus",
-            "mp3-320" => "mp3",
-            _ => continue,
-        });
-        if target.exists() {
-            info!("transcode: {} already exists; leaving the source", target.display());
-            continue;
-        }
-        let before = match path.metadata() {
-            Ok(meta) => meta.len(),
-            Err(_) => continue,
-        };
-        if !transcode_file(&path, &target, &quality).await {
-            warn!("transcode: kept {} after a failure", path.display());
-            continue;
-        }
-        let after = target.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let _ = tokio::fs::remove_file(&path).await;
-        report.before_bytes += before;
-        report.after_bytes += after;
-        report.saved_bytes += before.saturating_sub(after);
-        report.entries.push(TranscodeEntry {
-            path: target.to_string_lossy().to_string(),
-            before_bytes: before,
-            after_bytes: after,
-        });
-        info!(
-            "transcode: {} -> {} ({} -> {} bytes)",
-            path.display(),
-            target.display(),
-            before,
-            after
-        );
-    }
-    let report_path = config.data_dir.join("transcode-report.json");
-    match serde_json::to_vec_pretty(&report) {
-        Ok(bytes) => {
-            if let Err(error) = tokio::fs::write(&report_path, bytes).await {
-                warn!("transcode: could not write {}: {error}", report_path.display());
-            }
-        }
-        Err(error) => warn!("transcode: could not encode report: {error}"),
-    }
-    info!(
-        "transcode: {} file(s), {} -> {} bytes, saved {} bytes",
-        report.entries.len(),
-        report.before_bytes,
-        report.after_bytes,
-        report.saved_bytes
-    );
-}
 async fn validate_staged(source: &std::path::Path, quarantine: &std::path::Path) -> bool {
     let name = source.to_string_lossy().to_string();
     if !is_audio_name(&name) || is_forbidden_name(&name) {
@@ -2132,7 +979,10 @@ async fn validate_staged(source: &std::path::Path, quarantine: &std::path::Path)
         }
     }
     if !has_audio_stream(source).await {
-        warn!("import: {} is not readable audio; quarantining", source.display());
+        warn!(
+            "import: {} is not readable audio; quarantining",
+            source.display()
+        );
         quarantine_file(source, quarantine).await;
         return false;
     }
@@ -2162,136 +1012,11 @@ async fn quarantine_file(source: &std::path::Path, quarantine: &std::path::Path)
 }
 
 // ---------------------------------------------------------------------------
-// Lyrics: fetch missing sheets through the VPN and write them beside the audio
+// Reading a file's title for mapping it to the frozen edition's tracklist
 // ---------------------------------------------------------------------------
 
-const LRCLIB_USER_AGENT: &str =
-    "WaveFlow-Acquisition/0.1.0 (https://github.com/Danguilhen/waveflow-acquisition)";
-const LYRICS_MAX_BYTES: u64 = 1024 * 1024;
-
-fn is_lyrics_name(name: &str) -> bool {
-    matches!(extension_of(name).as_str(), "lrc" | "txt")
-}
-
-fn lyrics_file_size_ok(bytes: u64) -> bool {
-    (1..=LYRICS_MAX_BYTES).contains(&bytes)
-}
-
-/// Whether a text sidecar has an audio file with the same stem beside it. A
-/// release note ended in `.txt` and must not be filed as a lyric sheet, and a
-/// sidecar that matches no track would never be read by the scanner anyway.
-fn has_audio_sibling(source: &std::path::Path) -> bool {
-    let Some(parent) = source.parent() else {
-        return false;
-    };
-    let Some(stem) = source.file_stem() else {
-        return false;
-    };
-    let stem = stem.to_string_lossy();
-    if let Ok(entries) = std::fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !is_audio_name(&path.to_string_lossy()) {
-                continue;
-            }
-            if let Some(other) = path.file_stem() {
-                if other.to_string_lossy().eq_ignore_ascii_case(&stem) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// A `.lrc`/`.txt` sidecar may enter the library: right extension, sane size,
-/// text rather than a binary, a matching audio track beside it, and
-/// ClamAV-clean. Unlike audio it is not probed; the scanner reads its encoding
-/// itself.
-async fn validate_lyrics_file(
-    source: &std::path::Path,
-    quarantine: &std::path::Path,
-) -> bool {
-    let name = source.to_string_lossy().to_string();
-    if !is_lyrics_name(&name) || is_forbidden_name(&name) || !has_audio_sibling(source) {
-        return false;
-    }
-    match source.metadata() {
-        Ok(meta) if lyrics_file_size_ok(meta.len()) => {}
-        _ => return false,
-    }
-    match tokio::fs::read(source).await {
-        Ok(bytes) if !bytes.contains(&0) => {}
-        _ => return false,
-    }
-    match clamav_clean(source).await {
-        Ok(true) => true,
-        Ok(false) => {
-            warn!("import: ClamAV flagged {}; quarantining", source.display());
-            quarantine_file(source, quarantine).await;
-            false
-        }
-        Err(error) => {
-            warn!(
-                "import: ClamAV unavailable for {} ({error}); refusing lyrics",
-                source.display()
-            );
-            false
-        }
-    }
-}
-
-/// Write a sheet fetched from LRCLIB, scanned before it enters the library.
-async fn write_lyrics_file(
-    config: &Config,
-    destination: &std::path::Path,
-    content: &str,
-) -> bool {
-    if content.len() as u64 > LYRICS_MAX_BYTES || content.as_bytes().contains(&0) {
-        return false;
-    }
-    if let Some(parent) = destination.parent() {
-        if let Err(error) = tokio::fs::create_dir_all(parent).await {
-            warn!(
-                "lyrics: could not create {}: {error}",
-                parent.display()
-            );
-            return false;
-        }
-    }
-    let tmp = config
-        .data_dir
-        .join(format!("lyrics-{}.tmp", now_ms()));
-    if let Err(error) = tokio::fs::write(&tmp, content.as_bytes()).await {
-        warn!("lyrics: could not write {}: {error}", tmp.display());
-        return false;
-    }
-    if !clamav_clean(&tmp).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        warn!(
-            "lyrics: refusing an unreadable or infected sheet for {}",
-            destination.display()
-        );
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).await;
-    }
-    let filed = tokio::fs::rename(&tmp, destination).await.is_ok();
-    if !filed {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    filed
-}
-
-#[derive(Debug)]
 struct AudioTags {
-    artist: String,
     title: String,
-    album: String,
-    duration: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2302,8 +1027,6 @@ struct FfprobeOutput {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
-    #[serde(default)]
-    duration: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
 }
@@ -2320,7 +1043,7 @@ async fn read_audio_tags(path: &std::path::Path) -> Option<AudioTags> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:format_tags=artist,album_artist,title,album",
+            "format_tags=title",
             "-of",
             "json",
         ])
@@ -2333,226 +1056,11 @@ async fn read_audio_tags(path: &std::path::Path) -> Option<AudioTags> {
     }
     let probe: FfprobeOutput = serde_json::from_slice(&output.stdout).ok()?;
     let format = probe.format?;
-    let artist = ffprobe_tag(&format.tags, "artist")
-        .or_else(|| ffprobe_tag(&format.tags, "album_artist"))?
-        .trim()
-        .to_string();
     let title = ffprobe_tag(&format.tags, "title")?.trim().to_string();
-    let album = ffprobe_tag(&format.tags, "album")
-        .map(|album| album.trim().to_string())
-        .unwrap_or_default();
-    if artist.is_empty() || title.is_empty() {
+    if title.is_empty() {
         return None;
     }
-    let duration = format
-        .duration
-        .and_then(|duration| duration.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    Some(AudioTags {
-        artist,
-        title,
-        album,
-        duration,
-    })
-}
-
-/// Case, accents and punctuation do not make two names different.
-fn loose(value: &str) -> String {
-    value
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LrclibSong {
-    #[serde(default)]
-    track_name: String,
-    #[serde(default)]
-    artist_name: String,
-    #[serde(default)]
-    album_name: Option<String>,
-    #[serde(default)]
-    duration: f64,
-    #[serde(default)]
-    instrumental: bool,
-    #[serde(default)]
-    synced_lyrics: Option<String>,
-    #[serde(default)]
-    plain_lyrics: Option<String>,
-}
-
-fn lyrics_from_song(song: &LrclibSong) -> Option<(String, bool)> {
-    if song.instrumental {
-        return None;
-    }
-    if let Some(synced) = song
-        .synced_lyrics
-        .as_deref()
-        .map(str::trim)
-        .filter(|sheet| !sheet.is_empty())
-    {
-        return Some((synced.to_string(), true));
-    }
-    song.plain_lyrics
-        .as_deref()
-        .map(str::trim)
-        .filter(|sheet| !sheet.is_empty())
-        .map(|sheet| (sheet.to_string(), false))
-}
-
-/// Ask LRCLIB for a track's words. Only a confident match is accepted: same
-/// title and artist, a close duration, and the same album when both name one.
-async fn lrclib_lookup(
-    client: &reqwest::Client,
-    tags: &AudioTags,
-) -> Option<(String, bool)> {
-    let album_query = if tags.album.is_empty() {
-        String::new()
-    } else {
-        format!("&album_name={}", urlencoding(&tags.album))
-    };
-    let duration = tags.duration.round().max(0.0) as i64;
-    let exact = format!(
-        "https://lrclib.net/api/get?artist_name={}&track_name={}{}&duration={duration}",
-        urlencoding(&tags.artist),
-        urlencoding(&tags.title),
-        album_query
-    );
-    if let Ok(response) = client
-        .get(&exact)
-        .header("user-agent", LRCLIB_USER_AGENT)
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(song) = response.json::<LrclibSong>().await {
-                if let Some(found) = lyrics_from_song(&song) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-
-    // The search is deliberately broader than the exact lookup: an album tag
-    // that differs slightly ("Deluxe", a double space) must not hide the
-    // track. The album is checked below, where a real disagreement can still
-    // reject the candidate.
-    let search = format!(
-        "https://lrclib.net/api/search?artist_name={}&track_name={}",
-        urlencoding(&tags.artist),
-        urlencoding(&tags.title)
-    );
-    let response = client
-        .get(&search)
-        .header("user-agent", LRCLIB_USER_AGENT)
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let songs: Vec<LrclibSong> = response.json().await.ok()?;
-    let mut best: Option<(i64, &LrclibSong)> = None;
-    for song in &songs {
-        if loose(&song.track_name) != loose(&tags.title)
-            || loose(&song.artist_name) != loose(&tags.artist)
-        {
-            continue;
-        }
-        if tags.duration > 0.0
-            && song.duration > 0.0
-            && (song.duration - tags.duration).abs() > 3.0
-        {
-            continue;
-        }
-        let album_match = tags.album.is_empty()
-            || song
-                .album_name
-                .as_deref()
-                .map(|album| loose(album) == loose(&tags.album))
-                .unwrap_or(false);
-        if !tags.album.is_empty() {
-            if let Some(album) = song.album_name.as_deref() {
-                if !album.is_empty() && !album_match {
-                    continue;
-                }
-            }
-        }
-        let score = if album_match { 1000 } else { 0 }
-            - (song.duration - tags.duration).abs() as i64;
-        if best.as_ref().map(|(best, _)| score > *best).unwrap_or(true) {
-            best = Some((score, song));
-        }
-    }
-    best.and_then(|(_, song)| lyrics_from_song(song))
-}
-
-/// The sidecar path for a track: its full stem plus `.lrc`/`.txt`, not
-/// `with_extension`, which treats a dot inside the title as the extension
-/// ("01. I Might ◑" would become "01.lrc").
-fn lyrics_path(path: &std::path::Path, extension: &str) -> PathBuf {
-    let mut name = path
-        .file_stem()
-        .map(|stem| stem.to_os_string())
-        .unwrap_or_default();
-    name.push(".");
-    name.push(extension);
-    path.with_file_name(name)
-}
-
-/// Fetch and write lyrics for audio files that have no sheet of their own.
-/// Sequential and paced: LRCLIB asks for at most two requests a second.
-async fn prefetch_lyrics(config: &Config, files: &[PathBuf]) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    for path in files {
-        let name = path.to_string_lossy();
-        if !is_audio_name(&name) || is_forbidden_name(&name) {
-            continue;
-        }
-        if lyrics_path(path, "lrc").exists() || lyrics_path(path, "txt").exists() {
-            continue;
-        }
-        let Some(tags) = read_audio_tags(path).await else {
-            continue;
-        };
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let Some((content, synced)) = lrclib_lookup(&client, &tags).await else {
-            continue;
-        };
-        let destination = if synced {
-            lyrics_path(path, "lrc")
-        } else {
-            lyrics_path(path, "txt")
-        };
-        if write_lyrics_file(config, &destination, &content).await {
-            info!(
-                "lyrics: wrote {} from LRCLIB",
-                destination.display()
-            );
-        }
-    }
-}
-
-async fn backfill_lyrics(config: &Config, dir: &std::path::Path) {
-    let mut files = Vec::new();
-    collect_files_sync(dir, &mut files);
-    let audio: Vec<PathBuf> = files
-        .into_iter()
-        .filter(|path| is_audio_name(&path.to_string_lossy()))
-        .collect();
-    info!(
-        "lyrics: backfilling {} track(s) under {}",
-        audio.len(),
-        dir.display()
-    );
-    prefetch_lyrics(config, &audio).await;
-    info!("lyrics: backfill finished");
+    Some(AudioTags { title })
 }
 
 // ---------------------------------------------------------------------------
@@ -2630,11 +1138,7 @@ fn soulseek_key(username: &str, directory: &str) -> String {
 }
 
 /// Run a slskd search and return its responses (empty on any failure).
-async fn soulseek_search(
-    client: &reqwest::Client,
-    base: &str,
-    query: &str,
-) -> Vec<SlskdResponse> {
+async fn soulseek_search(client: &reqwest::Client, base: &str, query: &str) -> Vec<SlskdResponse> {
     let created = match client
         .post(format!("{base}/api/v0/searches"))
         .json(&serde_json::json!({ "searchText": query }))
@@ -2830,34 +1334,11 @@ fn pick_soulseek(
                 + (track_hits as i64) * 200
                 + quality * 100
                 - track_penalty * 10;
-            // Sidecars that belong to a chosen track travel with it: a peer
-            // often ships a `.lrc` beside each song, and that sheet is safer
-            // and better timed than anything fetched later.
-            let audio_stems: HashSet<String> = audio
-                .iter()
-                .map(|file| song_stem(&file.filename))
-                .collect();
-            let sidecars: Vec<&SlskdFile> = files
-                .iter()
-                .filter(|file| {
-                    is_lyrics_name(&file.filename)
-                        && !is_forbidden_name(&file.filename)
-                        && !file.is_locked
-                        && lyrics_file_size_ok(file.size)
-                        && audio_stems.contains(&song_stem(&file.filename))
-                })
-                .copied()
-                .collect();
-            let picked: Vec<&SlskdFile> =
-                audio.iter().chain(sidecars.iter()).copied().collect();
             let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
                 remote_dir: dir.clone(),
-                files: picked
-                    .iter()
-                    .map(|f| (f.filename.clone(), f.size))
-                    .collect(),
+                files: audio.iter().map(|f| (f.filename.clone(), f.size)).collect(),
             };
             if best
                 .as_ref()
@@ -2926,11 +1407,7 @@ async fn find_soulseek_release(
     None
 }
 
-async fn enqueue_soulseek(
-    client: &reqwest::Client,
-    base: &str,
-    pick: &SoulseekPick,
-) -> bool {
+async fn enqueue_soulseek(client: &reqwest::Client, base: &str, pick: &SoulseekPick) -> bool {
     let url = format!(
         "{base}/api/v0/transfers/downloads/{}",
         path_escape(&pick.username)
@@ -2976,172 +1453,6 @@ fn collect_files_sync(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Import finished Soulseek downloads: once every enqueued file has succeeded,
-/// validate the matching local files and file them into the library folder.
-async fn import_soulseek(
-    client: &reqwest::Client,
-    state: &AppState,
-    import_dir: &std::path::Path,
-) -> Result<bool> {
-    let Some(base) = state.config.soulseek_url.clone() else {
-        return Ok(false);
-    };
-    let users: Vec<SlskdUserDownloads> = match client
-        .get(format!("{base}/api/v0/transfers/downloads"))
-        .send()
-        .await
-    {
-        Ok(response) => match response.error_for_status() {
-            Ok(response) => match response.json().await {
-                Ok(users) => users,
-                Err(_) => return Ok(false),
-            },
-            Err(_) => return Ok(false),
-        },
-        Err(_) => return Ok(false),
-    };
-
-    let downloads_root = state.config.data_dir.join("soulseek");
-    let mut moved_any = false;
-    let mut completed_any = false;
-    let mut imported_paths: Vec<PathBuf> = Vec::new();
-
-    for user in &users {
-        for directory in &user.directories {
-            // Only the audio in a folder decides whether the album is done;
-            // metadata (.log/.cue/.nfo) is ignored, while a matching .lrc/.txt
-            // travels with its song when the peer finished sending it.
-            let audio: Vec<&SlskdFile> = directory
-                .files
-                .iter()
-                .filter(|file| {
-                    is_audio_name(&file.filename) && !is_forbidden_name(&file.filename)
-                })
-                .collect();
-            if audio.is_empty() {
-                continue;
-            }
-            let all_done = audio.iter().all(|file| {
-                file.state
-                    .as_deref()
-                    .map(|state| state.to_ascii_lowercase().contains("succeeded"))
-                    .unwrap_or(false)
-            });
-            if !all_done {
-                continue;
-            }
-            completed_any = true;
-
-            let sidecars: Vec<&SlskdFile> = directory
-                .files
-                .iter()
-                .filter(|file| {
-                    is_lyrics_name(&file.filename)
-                        && !is_forbidden_name(&file.filename)
-                        && !file.is_locked
-                        && lyrics_file_size_ok(file.size)
-                })
-                .collect();
-
-            // The library folder is the remote directory's last path segment
-            // ("HONNE - Love Me Not (2018)"), matching a normal album folder.
-            let folder = sanitize_folder(&last_segment(&directory.directory));
-            if folder.is_empty() {
-                continue;
-            }
-            let mut wanted: HashSet<String> = audio
-                .iter()
-                .map(|file| basename(&file.filename).to_ascii_lowercase())
-                .collect();
-            for file in &sidecars {
-                if file
-                    .state
-                    .as_deref()
-                    .map(|state| state.to_ascii_lowercase().contains("succeeded"))
-                    .unwrap_or(false)
-                {
-                    wanted.insert(basename(&file.filename).to_ascii_lowercase());
-                }
-            }
-            let mut local = Vec::new();
-            collect_files_sync(&downloads_root, &mut local);
-
-            let quality_key = soulseek_key(&user.username, &directory.directory);
-            let job = state.worker_jobs.read().await.get(&quality_key).cloned();
-            let destination_root = job
-                .as_ref()
-                .map(|job| job.library_root.clone())
-                .unwrap_or_else(|| import_dir.to_path_buf());
-            let default_quality = current_quality(state).await;
-            let quality = import_quality_for(state, &quality_key)
-                .await
-                .unwrap_or(default_quality);
-            let mut moved = 0u32;
-            let mut directory_paths: Vec<PathBuf> = Vec::new();
-            for path in local {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if !wanted.contains(&name.to_ascii_lowercase()) {
-                    continue;
-                }
-                let destination = destination_root.join(&folder).join(&name);
-                if is_lyrics_name(&name) {
-                    if !validate_lyrics_file(&path, &state.config.quarantine_dir).await {
-                        continue;
-                    }
-                    if move_file(&path, &destination).await {
-                        moved += 1;
-                    }
-                    continue;
-                }
-                if !validate_staged(&path, &state.config.quarantine_dir).await {
-                    continue;
-                }
-                if let Some(filed) = import_audio(&path, &destination, &quality).await {
-                    moved += 1;
-                    directory_paths.push(filed.clone());
-                    imported_paths.push(filed);
-                }
-            }
-
-            if moved > 0 {
-                take_import_quality(state, &quality_key).await;
-                moved_any = true;
-                info!("soulseek: imported {moved} file(s) into {folder}");
-                if let Some(job) = job {
-                    state.worker_jobs.write().await.remove(&quality_key);
-                    let paths = relative_paths(&directory_paths, &job.library_root);
-                    report_worker_status(
-                        state,
-                        &job.server_id,
-                        "completed",
-                        &paths,
-                        None,
-                        None,
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    if !imported_paths.is_empty() {
-        prefetch_lyrics(&state.config, &imported_paths).await;
-    }
-
-    // Clear the finished transfers so the same files are not considered again.
-    if completed_any {
-        let _ = client
-            .delete(format!("{base}/api/v0/transfers/downloads/all/completed"))
-            .send()
-            .await;
-    }
-
-    Ok(moved_any)
-}
-
 /// The last path segment of a remote directory, either slash style.
 fn last_segment(directory: &str) -> String {
     directory
@@ -3155,296 +1466,6 @@ fn last_segment(directory: &str) -> String {
 // ---------------------------------------------------------------------------
 // Requests, approval, gaps, and the live dashboard behind the admin screen
 // ---------------------------------------------------------------------------
-
-
-
-
-/// Metadata request limits: enough for a person searching and opening a few
-/// releases in a minute, low enough that one credential cannot drive the
-/// indexers. Covers are images, so they get a wider allowance.
-const RATE_WINDOW: Duration = Duration::from_secs(60);
-const COVER_RATE_LIMIT: u32 = 240;
-/// Successful answers kept in memory; the caches are a courtesy, not a store.
-const SEARCH_CACHE_MAX: usize = 256;
-const RELEASE_CACHE_MAX: usize = 512;
-/// Longest query MusicBrainz is asked; a novel pasted into the box is not a
-/// search, and it would only burn the upstream budget.
-const MAX_SEARCH_CHARS: usize = 200;
-/// A job that has not imported anything in this long is reported failed
-/// rather than heartbeated forever. The server lease alone cannot end it,
-/// because the heartbeat is what keeps the lease alive.
-const WORKER_JOB_MAX: Duration = Duration::from_secs(6 * 60 * 60);
-
-
-
-/// Counts one request against `key`, or refuses it. The key names the account
-/// for metadata calls and the client address for covers, which cannot carry a
-/// bearer through an `<img>`.
-async fn allow_request(state: &AppState, key: String, limit: u32) -> bool {
-    state.rate.lock().await.allow(&key, limit, RATE_WINDOW)
-}
-
-/// The address nginx names for the browser. It writes `X-Real-IP` from
-/// `$remote_addr`, so it cannot be chosen by the caller; the first
-/// `X-Forwarded-For` entry is the fallback, and `local` is what a direct
-/// loopback request looks like.
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-real-ip")
-        .or_else(|| headers.get("x-forwarded-for"))
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(',').next().unwrap_or(value).trim())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("local")
-        .to_owned()
-}
-
-/// Inserts into a cache without letting it grow past `max`. The entry dropped
-/// is arbitrary; the next search or release asks again.
-fn insert_capped<K, V>(map: &mut HashMap<K, V>, key: K, value: V, max: usize)
-where
-    K: Eq + std::hash::Hash + Clone,
-{
-    if map.len() >= max && !map.contains_key(&key) {
-        if let Some(old) = map.keys().next().cloned() {
-            map.remove(&old);
-        }
-    }
-    map.insert(key, value);
-}
-
-
-
-
-
-
-
-
-#[derive(Debug, Deserialize)]
-struct WorkerJobClaim {
-    id: String,
-    library_root: String,
-    #[serde(default)]
-    release_group_mbid: Option<String>,
-    artist: String,
-    title: String,
-    #[serde(default)]
-    year: Option<i32>,
-    quality: String,
-    #[serde(default)]
-    lease_seconds: i64,
-}
-
-fn bearer_value(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-}
-
-/// A constant-time comparison for the worker token. The length is not
-/// secret; the bytes are compared without returning at the first difference.
-fn tokens_equal(expected: &str, provided: &str) -> bool {
-    if expected.len() != provided.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in expected.bytes().zip(provided.bytes()) {
-        difference |= left ^ right;
-    }
-    difference == 0
-}
-
-fn worker_authorized(config: &Config, headers: &HeaderMap) -> bool {
-    let Some(expected) = config.worker_token.as_deref() else {
-        return false;
-    };
-    let Some(provided) = bearer_value(headers) else {
-        return false;
-    };
-    tokens_equal(expected, provided)
-}
-
-fn require_worker(config: &Config, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if config.worker_token.is_none() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    if worker_authorized(config, headers) {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
-}
-
-async fn worker_loop(state: Arc<AppState>) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let interval = state.config.worker_poll_interval_secs.max(5);
-    loop {
-        heartbeat_worker_jobs(&state, &client).await;
-        if let Some(job) = claim_worker_job(&state, &client).await {
-            let job_state = state.clone();
-            tokio::spawn(async move { run_worker_job(job_state, job).await });
-        }
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-    }
-}
-
-async fn claim_worker_job(
-    state: &AppState,
-    client: &reqwest::Client,
-) -> Option<WorkerJobClaim> {
-    let token = state.config.worker_token.as_deref()?;
-    let base = state.config.waveflow_url.trim_end_matches('/');
-    let response = client
-        .post(format!("{base}/api/v2/acquisition/worker/claim"))
-        .bearer_auth(token)
-        .json(&serde_json::json!({ "worker_id": state.config.worker_id }))
-        .send()
-        .await
-        .map_err(|error| warn!("worker: claim failed: {error}"))
-        .ok()?;
-    match response.status().as_u16() {
-        200 => response
-            .json::<WorkerJobClaim>()
-            .await
-            .map_err(|error| warn!("worker: could not read the claimed job: {error}"))
-            .ok(),
-        204 => None,
-        status => {
-            warn!("worker: claim returned {status}");
-            None
-        }
-    }
-}
-
-async fn run_worker_job(state: Arc<AppState>, job: WorkerJobClaim) {
-    info!(
-        "worker: claimed {} - {} ({:?}), lease {}s",
-        job.artist, job.title, job.year, job.lease_seconds
-    );
-    let quality = if valid_quality(&job.quality) {
-        job.quality.as_str()
-    } else {
-        state.config.quality.as_str()
-    };
-    match try_acquire(
-        &state,
-        &job.artist,
-        &job.title,
-        job.release_group_mbid.as_deref(),
-        None,
-        Some(quality),
-    )
-    .await
-    {
-        Ok(AcquireOutcome::Acquired(key)) => {
-            state.worker_jobs.write().await.insert(
-                key.clone(),
-                WorkerJob {
-                    server_id: job.id.clone(),
-                    library_root: PathBuf::from(&job.library_root),
-                    started: Instant::now(),
-                },
-            );
-            info!(
-                "worker: enqueued {} - {} ({key}) for server job {}",
-                job.artist, job.title, job.id
-            );
-        }
-        Ok(AcquireOutcome::NotFound) => {
-            report_worker_status(&state, &job.id, "not_found", &[], None, None).await;
-        }
-        Err(status) => {
-            report_worker_status(
-                &state,
-                &job.id,
-                "failed",
-                &[],
-                Some("worker_error"),
-                Some(&format!("acquisition failed with {status:?}")),
-            )
-            .await;
-        }
-    }
-}
-
-async fn heartbeat_worker_jobs(state: &AppState, client: &reqwest::Client) {
-    let Some(token) = state.config.worker_token.as_deref() else {
-        return;
-    };
-    let base = state.config.waveflow_url.trim_end_matches('/');
-    let jobs: Vec<(String, String, Instant)> = state
-        .worker_jobs
-        .read()
-        .await
-        .iter()
-        .map(|(key, job)| (key.clone(), job.server_id.clone(), job.started))
-        .collect();
-    // One downloads listing covers every Soulseek job this pass; asking once
-    // per job would multiply the same call.
-    let downloads = if jobs.iter().any(|(key, _, _)| key.starts_with("soulseek:")) {
-        slskd_downloads(client, state).await
-    } else {
-        Vec::new()
-    };
-    for (key, id, started) in jobs {
-        if started.elapsed() > WORKER_JOB_MAX {
-            state.worker_jobs.write().await.remove(&key);
-            report_worker_status(
-                state,
-                &id,
-                "failed",
-                &[],
-                Some("worker_timeout"),
-                Some("the worker did not import the release in six hours"),
-            )
-            .await;
-            continue;
-        }
-        let (progress_bytes, total_bytes) = if let Some(hash) = key.strip_prefix("torrent:") {
-            torrent_progress(client, state, hash).await
-        } else if let Some(rest) = key.strip_prefix("soulseek:") {
-            soulseek_progress(&downloads, rest)
-        } else {
-            (None, None)
-        };
-        let response = client
-            .post(format!(
-                "{base}/api/v2/acquisition/worker/jobs/{id}/heartbeat"
-            ))
-            .bearer_auth(token)
-            .json(&serde_json::json!({
-                "worker_id": state.config.worker_id,
-                "progress_bytes": progress_bytes,
-                "total_bytes": total_bytes,
-            }))
-            .send()
-            .await;
-        match response {
-            Ok(response) if response.status().as_u16() == 404 => {
-                state
-                    .worker_jobs
-                    .write()
-                    .await
-                    .retain(|_, job| job.server_id != id);
-            }
-            Ok(response) if !response.status().is_success() => {
-                warn!("worker: heartbeat for {id} returned {}", response.status());
-            }
-            Err(error) => warn!("worker: heartbeat for {id} failed: {error}"),
-            _ => {}
-        }
-    }
-}
 
 /// Bytes moved and total bytes for an in-flight torrent, from rqbit's stats.
 async fn torrent_progress(
@@ -3475,10 +1496,7 @@ async fn torrent_progress(
 }
 
 /// Fetch every active slskd download in one call.
-async fn slskd_downloads(
-    client: &reqwest::Client,
-    state: &AppState,
-) -> Vec<SlskdUserDownloads> {
+async fn slskd_downloads(client: &reqwest::Client, state: &AppState) -> Vec<SlskdUserDownloads> {
     let Some(base) = state.config.soulseek_url.as_deref() else {
         return Vec::new();
     };
@@ -3527,68 +1545,6 @@ fn soulseek_progress(users: &[SlskdUserDownloads], key: &str) -> (Option<i64>, O
     )
 }
 
-async fn report_worker_status(
-    state: &AppState,
-    server_id: &str,
-    status: &str,
-    paths: &[String],
-    error_code: Option<&str>,
-    error_detail: Option<&str>,
-) {
-    let Some(token) = state.config.worker_token.as_deref() else {
-        return;
-    };
-    let base = state.config.waveflow_url.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let body = serde_json::json!({
-        "worker_id": state.config.worker_id,
-        "status": status,
-        "imported_paths": paths,
-        "error_code": error_code,
-        "error_detail": error_detail,
-    });
-    match client
-        .post(format!(
-            "{base}/api/v2/acquisition/worker/jobs/{server_id}/status"
-        ))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) if !response.status().is_success() => {
-            warn!(
-                "worker: status {status} for {server_id} returned {}",
-                response.status()
-            );
-        }
-        Err(error) => warn!("worker: status {status} for {server_id} failed: {error}"),
-        _ => {}
-    }
-}
-
-fn relative_paths(paths: &[PathBuf], root: &std::path::Path) -> Vec<String> {
-    paths
-        .iter()
-        .filter_map(|path| path.strip_prefix(root).ok())
-        .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .collect()
-}
-
-
-
-
-
-
-
-
-
-
-
-
 /// Wait for SIGTERM (systemd) or Ctrl-C.
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -3612,15 +1568,9 @@ async fn shutdown_signal() {
     }
 }
 
-
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
 
     fn row(title: &str, seeds: u64) -> TorrentResult {
         TorrentResult {
@@ -3658,46 +1608,6 @@ mod tests {
     fn returns_none_when_nothing_matches() {
         let rows = vec![row("Nope", 3), row("Also nope", 9)];
         assert!(pick_best_release(&rows, "Burial", "Untrue", None).is_none());
-    }
-
-    #[test]
-    fn search_matches_prefers_an_album_title_but_not_a_track_title() {
-        let album = MusicResult {
-            mbid: "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e".to_string(),
-            title: "Kim Bum Soo".to_string(),
-            artist: "김범수".to_string(),
-            year: Some(2008),
-            kind: Some("Album".to_string()),
-        };
-        assert!(search_matches(&album, "Kim Bum Soo"));
-        assert!(search_matches(&album, "김범수"));
-        assert!(!search_matches(&album, "슬픔활용법"));
-    }
-
-    #[test]
-    fn a_recording_maps_to_its_release_group() {
-        let recording = MbRecording {
-            title: "Sadness Guide".to_string(),
-            artist_credit: vec![MbArtistCredit {
-                name: "김범수".to_string(),
-            }],
-            releases: vec![MbRecordingRelease {
-                date: Some("2008-08-19".to_string()),
-                release_group: Some(MbRecordingReleaseGroup {
-                    id: "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e".to_string(),
-                    title: "Kim Bum Soo".to_string(),
-                    primary_type: Some("Album".to_string()),
-                    secondary_types: Vec::new(),
-                    first_release_date: Some("2008-08-19".to_string()),
-                    artist_credit: Vec::new(),
-                }),
-            }],
-        };
-        let results = recording_results(vec![recording]);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].mbid, "599dffe0-62d3-44e2-a4bf-1171d6a9fa4e");
-        assert_eq!(results[0].artist, "김범수");
-        assert_eq!(results[0].year, Some(2008));
     }
 
     #[test]
@@ -3745,15 +1655,7 @@ mod tests {
         assert_eq!(pick.files.len(), 15);
         // Without the hint, the Latin album title alone does not name this
         // folder, so the confidence gate still refuses it.
-        assert!(pick_soulseek(
-            &[response],
-            "김범수",
-            "Kim Bum Soo",
-            Some(15),
-            None,
-            &[]
-        )
-        .is_none());
+        assert!(pick_soulseek(&[response], "김범수", "Kim Bum Soo", Some(15), None, &[]).is_none());
     }
 
     #[test]
@@ -3795,135 +1697,6 @@ mod tests {
         ];
         let best = pick_best_release(&rows, "James Morrison", "Undiscovered", None).unwrap();
         assert!(best.title.to_lowercase().contains("flac"));
-    }
-
-
-
-    #[test]
-    fn lyrics_prefer_synced_and_skip_an_instrumental() {
-        let song = LrclibSong {
-            track_name: "I Might".to_string(),
-            artist_name: "Honne".to_string(),
-            album_name: Some("Love Me / Love Me Not".to_string()),
-            duration: 256.0,
-            instrumental: false,
-            synced_lyrics: Some("[00:01.00]hello".to_string()),
-            plain_lyrics: Some("hello".to_string()),
-        };
-        assert_eq!(lyrics_from_song(&song), Some(("[00:01.00]hello".to_string(), true)));
-        let instrumental = LrclibSong {
-            instrumental: true,
-            ..song
-        };
-        assert!(lyrics_from_song(&instrumental).is_none());
-    }
-
-    #[test]
-    fn only_text_sidecars_are_lyrics() {
-        assert!(is_lyrics_name("01 - Archangel.lrc"));
-        assert!(is_lyrics_name("track.TXT"));
-        assert!(!is_lyrics_name("track.flac"));
-        assert!(!is_lyrics_name("cover.jpg"));
-        assert!(lyrics_file_size_ok(10));
-        assert!(!lyrics_file_size_ok(0));
-        assert!(!lyrics_file_size_ok(LYRICS_MAX_BYTES + 1));
-    }
-
-    #[test]
-    fn lyrics_path_keeps_a_dotted_title() {
-        assert_eq!(
-            lyrics_path(
-                std::path::Path::new("/music/HONNE/01. I Might ◑.flac"),
-                "lrc"
-            ),
-            PathBuf::from("/music/HONNE/01. I Might ◑.lrc")
-        );
-        assert_eq!(
-            lyrics_path(std::path::Path::new("/music/x/01.flac"), "txt"),
-            PathBuf::from("/music/x/01.txt")
-        );
-    }
-
-    #[test]
-    fn soulseek_carries_a_matching_lyric_sidecar() {
-        let file = |name: &str, size: u64| SlskdFile {
-            filename: name.to_string(),
-            size,
-            state: None,
-            is_locked: false,
-            bytes_transferred: 0,
-        };
-        let response = SlskdResponse {
-            username: "peer".to_string(),
-            files: vec![
-                file("Music/Artist/Album/01 First.flac", 30 * 1024 * 1024),
-                file("Music/Artist/Album/01 First.lrc", 200),
-                file("Music/Artist/Album/02 Second.flac", 30 * 1024 * 1024),
-                file("Music/Artist/Album/02 Second.lrc", 200),
-                file("Music/Artist/Album/notes.lrc", 200),
-                file("Music/Artist/Album/cover.jpg", 200),
-            ],
-        };
-        let pick = pick_soulseek(&[response], "Artist", "Album", None, None, &[]).expect("a pick");
-        let names: Vec<&str> = pick
-            .files
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        assert_eq!(names.len(), 4);
-        assert!(names.iter().any(|name| name.ends_with("01 First.lrc")));
-        assert!(names.iter().any(|name| name.ends_with("02 Second.lrc")));
-        assert!(!names.iter().any(|name| name.ends_with("notes.lrc")));
-    }
-
-    #[test]
-    fn rate_limiter_allows_the_limit_and_then_refuses() {
-        let mut limiter = RateLimiter::default();
-        assert!(limiter.allow("search:alice", 2, RATE_WINDOW));
-        assert!(limiter.allow("search:alice", 2, RATE_WINDOW));
-        assert!(!limiter.allow("search:alice", 2, RATE_WINDOW));
-        // Another key has its own window.
-        assert!(limiter.allow("search:bob", 2, RATE_WINDOW));
-    }
-
-    #[test]
-    fn rate_limiter_starts_a_new_window() {
-        let window = Duration::from_millis(1);
-        let mut limiter = RateLimiter::default();
-        assert!(limiter.allow("cover:local", 1, window));
-        assert!(!limiter.allow("cover:local", 1, window));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(limiter.allow("cover:local", 1, window));
-    }
-
-    #[test]
-    fn insert_capped_keeps_the_map_bounded() {
-        let mut map = HashMap::new();
-        insert_capped(&mut map, "a", 1, 2);
-        insert_capped(&mut map, "b", 2, 2);
-        insert_capped(&mut map, "c", 3, 2);
-        assert_eq!(map.len(), 2);
-        assert!(map.contains_key("c"));
-    }
-
-    #[test]
-    fn client_ip_prefers_the_header_nginx_writes() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(client_ip(&headers), "local");
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
-        );
-        assert_eq!(client_ip(&headers), "203.0.113.9");
-        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
-        assert_eq!(client_ip(&headers), "198.51.100.7");
-    }
-
-    #[test]
-    fn an_mbid_is_thirty_six_hex_or_hyphen_characters() {
-        assert!(is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4e"));
-        assert!(!is_valid_mbid("../../etc/passwd"));
-        assert!(!is_valid_mbid("599dffe0-62d3-44e2-a4bf-1171d6a9fa4"));
     }
 
     #[test]

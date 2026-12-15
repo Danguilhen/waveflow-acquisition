@@ -8,7 +8,6 @@ let
   stateDir = cfg.stateDir or "/run/waveflow-acquisition";
   wgInterface = "wg-acq";
   listenPort = cfg.listenPort or 57391;
-  sidecarPort = cfg.sidecarPort or 7779;
   tunnelListenPort = cfg.tunnelListenPort or 51821;
   wireguardAddress = cfg.wireguardAddress or "100.64.0.2/32";
   wireguardPrivateKeyFile = cfg.wireguardPrivateKeyFile or "";
@@ -37,7 +36,7 @@ in
     enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "WaveFlow acquisition service: OIDC-aware torrent acquisition with VPN kill switch and local ask UI.";
+      description = "WaveFlow acquisition worker: an RFC-033 client that fetches approved releases over a VPN kill switch.";
     };
 
     dataDir = lib.mkOption {
@@ -58,10 +57,30 @@ in
       description = "rqbit listen port (peer connections).";
     };
 
-    sidecarPort = lib.mkOption {
-      type = lib.types.port;
-      default = 7779;
-      description = "Sidecar HTTP API and ask UI listen port.";
+    serverUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "http://127.0.0.1:4533";
+      description = "WaveFlow server base URL the worker calls.";
+    };
+
+    workerTokenFile = lib.mkOption {
+      type = lib.types.str;
+      description = ''
+        File holding the registered worker token (`wfw_…`) created by a
+        WaveFlow administrator.
+      '';
+    };
+
+    soulseekUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "slskd base URL, or empty to disable Soulseek.";
+    };
+
+    fallbackQuality = lib.mkOption {
+      type = lib.types.enum [ "source" "flac" "mp3-320" "opus-160" ];
+      default = "opus-160";
+      description = "Quality used only when a server job payload names none.";
     };
 
     tunnelListenPort = lib.mkOption {
@@ -169,8 +188,8 @@ in
     systemd.services.rqbit = {
       description = "rqbit torrent client over WireGuard";
       documentation = "https://github.com/rqbit/rqbit";
-      wants = [ "network-online.target" "networking-wireguard-${wgInterface}.service" ];
-      after = [ "network-online.target" "networking-wireguard-${wgInterface}.service" ];
+      wants = [ "network-online.target" "wireguard-${wgInterface}.target" ];
+      after = [ "network-online.target" "wireguard-${wgInterface}.target" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
@@ -198,13 +217,13 @@ in
     };
 
     # ----------------------------------------------------------------------
-    # WaveFlow acquisition sidecar: ask UI + rqbit client
+    # WaveFlow acquisition worker: RFC-033 client over rqbit
     # ----------------------------------------------------------------------
     systemd.services.waveflow-acquisition = {
-      description = "WaveFlow acquisition sidecar (ask UI over rqbit)";
+      description = "WaveFlow acquisition worker over rqbit";
       documentation = "https://github.com/Danguilhen/waveflow-acquisition";
-      wants = [ "network-online.target" "rqbit.service" "networking-wireguard-${wgInterface}.service" ];
-      after = [ "network-online.target" "rqbit.service" "networking-wireguard-${wgInterface}.service" ];
+      wants = [ "network-online.target" "rqbit.service" "wireguard-${wgInterface}.target" ];
+      after = [ "network-online.target" "rqbit.service" "wireguard-${wgInterface}.target" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
@@ -216,11 +235,11 @@ in
         StateDirectoryMode = "0750";
         RuntimeDirectory = stateDir;
         RuntimeDirectoryMode = "0750";
-        ExecStart = "${sidecar}/bin/waveflow-acquisition-sidecar --listen 127.0.0.1:${toString sidecarPort} --rqbit-url ${rqbitUrl} --data-dir ${dataDir}";
+        ExecStart = "${sidecar}/bin/waveflow-acquisition --server-url ${cfg.serverUrl} --worker-token-file ${cfg.workerTokenFile} --rqbit-url ${rqbitUrl} --data-dir ${dataDir} --quality ${cfg.fallbackQuality}"
+          + lib.optionalString (cfg.soulseekUrl != "") " --soulseek-url ${cfg.soulseekUrl}";
         Restart = "on-failure";
         RestartSec = 5;
         Environment = lib.mapAttrsToList (k: v: "${k}=${v}") {
-          WAVEFLOW_ACQ_LISTEN = "127.0.0.1:${toString sidecarPort}";
           WAVEFLOW_ACQ_RQBIT_URL = rqbitUrl;
           WAVEFLOW_ACQ_DATA_DIR = toString dataDir;
         } // cfg.extraEnv;
@@ -282,7 +301,7 @@ in
         owner = userName;
         group = groupName;
         mode = "0400";
-        restartUnits = [ "networking-wireguard-${wgInterface}.service" "rqbit.service" "waveflow-acquisition.service" ];
+        restartUnits = [ "wireguard-${wgInterface}.target" "rqbit.service" "waveflow-acquisition.service" ];
       };
       settings.key = "waveflow-acquisition/wireguard-private-key";
     };
