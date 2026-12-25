@@ -20,9 +20,10 @@ use super::*;
 const WORKER_PROTOCOL: &str = "1-draft";
 const WORKER_CAPABILITIES: [&str; 2] = ["job:acquire.release", "library:deliver"];
 const KINDS: [&str; 1] = ["acquire.release"];
-/// A torrent that has not moved a byte for this long is holding up the
-/// single-worker queue behind a dead swarm; release the job and try the next.
-const TORRENT_STALL_LIMIT: Duration = Duration::from_secs(180);
+/// A download that has not moved a byte for this long is holding up the
+/// single-worker queue behind a dead swarm or an unserved Soulseek peer;
+/// release the job and try the next.
+const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Deserialize)]
 struct HelloAnswer {
@@ -507,31 +508,7 @@ async fn execute_job(
             );
         }
         let imported = if let Some(hash) = key.strip_prefix("torrent:") {
-            let imported =
-                import_finished_torrent(client, state, hash, staging, quality, control).await;
-            if imported.is_ok() {
-                let (done, _total) = crate::torrent_progress(client, state, hash).await;
-                if let Some(done) = done.filter(|done| *done > 0) {
-                    let done = done.max(0) as u64;
-                    if done > last_progress {
-                        last_progress = done;
-                        last_progress_at = Instant::now();
-                    }
-                }
-                if last_progress_at.elapsed() >= TORRENT_STALL_LIMIT
-                    && !matches!(imported, Ok(Some(_)))
-                {
-                    delete_torrent(client, state, hash).await;
-                    return PipelineOutcome::Failed(
-                        "timed_out",
-                        format!(
-                            "torrent {hash} made no progress for {} seconds",
-                            TORRENT_STALL_LIMIT.as_secs()
-                        ),
-                    );
-                }
-            }
-            imported
+            import_finished_torrent(client, state, hash, staging, quality, control).await
         } else if let Some(rest) = key.strip_prefix("soulseek:") {
             import_finished_soulseek(client, state, rest, staging, quality, control).await
         } else {
@@ -540,6 +517,30 @@ async fn execute_job(
                 "the downloader returned an unknown job key".to_owned(),
             );
         };
+        if imported.is_ok() {
+            let (done, _total) = progress_for(state, client, Some(&key)).await;
+            if let Some(done) = done.filter(|done| *done > 0) {
+                let done = done.max(0) as u64;
+                if done > last_progress {
+                    last_progress = done;
+                    last_progress_at = Instant::now();
+                }
+            }
+            if last_progress_at.elapsed() >= DOWNLOAD_STALL_LIMIT
+                && !matches!(imported, Ok(Some(_)))
+            {
+                if let Some(hash) = key.strip_prefix("torrent:") {
+                    delete_torrent(client, state, hash).await;
+                }
+                return PipelineOutcome::Failed(
+                    "timed_out",
+                    format!(
+                        "download {key} made no progress for {} seconds",
+                        DOWNLOAD_STALL_LIMIT.as_secs()
+                    ),
+                );
+            }
+        }
         match imported {
             Ok(Some(paths)) => break paths,
             Ok(None) => {}
