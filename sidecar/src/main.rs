@@ -1316,6 +1316,7 @@ fn pick_soulseek(
     track_titles: &[String],
 ) -> Option<SoulseekPick> {
     let artist_token = first_token(artist);
+    let artist_tokens: HashSet<String> = significant_tokens(artist).into_iter().collect();
     let title_tokens = significant_tokens(title);
     let hint_tokens = query.map(significant_tokens).unwrap_or_default();
     let needed = (title_tokens.len() + 1) / 2;
@@ -1422,9 +1423,34 @@ fn pick_soulseek(
                 .iter()
                 .filter(|track| haystack.contains(track.as_str()))
                 .count();
-            let title_ok = title_tokens.is_empty() || hits >= needed.max(1);
+            let self_titled = !title_tokens.is_empty()
+                && title_tokens
+                    .iter()
+                    .all(|token| artist_tokens.contains(token));
+            let title_ok = if title_tokens.is_empty() {
+                true
+            } else if self_titled {
+                let base_ok = hits >= needed.max(1);
+                let mut removed = HashSet::new();
+                let extra = album_scope.split_whitespace().any(|word| {
+                    if artist_tokens.contains(word) && removed.insert(word.to_string()) {
+                        false
+                    } else {
+                        word.len() >= 2
+                            && !title_tokens.iter().any(|token| token == word)
+                            && !is_torrent_noise_token(word)
+                    }
+                });
+                base_ok && !extra
+            } else {
+                hits >= needed.max(1)
+            };
+            let track_ok = expected_titles.is_empty()
+                || track_hits >= ((expected_titles.len() + 1) / 2).max(1);
+            let strong_tracks =
+                !expected_titles.is_empty() && track_hits * 4 >= expected_titles.len() * 3;
             let hint_ok = !hint_tokens.is_empty() && hint_hits >= 1;
-            if !title_ok && !hint_ok {
+            if !((title_ok && track_ok) || hint_ok || strong_tracks) {
                 continue;
             }
             let quality = audio
@@ -1860,6 +1886,56 @@ mod tests {
             Some(15),
             None,
             &[]
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn soulseek_rejects_a_wrong_self_titled_compilation() {
+        let file = |path: &str| SlskdFile {
+            filename: path.to_string(),
+            size: 30 * 1024 * 1024,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let target: Vec<String> = (1..=15).map(|track| format!("Target {track}")).collect();
+        let wrong = SlskdResponse {
+            username: "peer".to_string(),
+            files: (1..=15)
+                .map(|track| {
+                    file(&format!(
+                        "music/Florent Pagny/Florent Pagny (1999)/{track:02} - Other {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        assert!(pick_soulseek(
+            &[wrong],
+            "Florent Pagny",
+            "Florent Pagny",
+            Some(15),
+            None,
+            &target
+        )
+        .is_none());
+        let right = SlskdResponse {
+            username: "peer".to_string(),
+            files: (1..=15)
+                .map(|track| {
+                    file(&format!(
+                        "music/Florent Pagny/Florent Pagny (2008)/{track:02} - Target {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        assert!(pick_soulseek(
+            &[right],
+            "Florent Pagny",
+            "Florent Pagny",
+            Some(15),
+            None,
+            &target
         )
         .is_some());
     }
