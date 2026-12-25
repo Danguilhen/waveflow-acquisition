@@ -393,19 +393,42 @@ fn pick_best_release<'a>(
     let artist_token = first_token(artist);
     let title_tokens = significant_tokens(title);
     let hint_tokens = query.map(significant_tokens).unwrap_or_default();
+    let expected_tokens: HashSet<String> = significant_tokens(&format!("{artist} {title}"))
+        .into_iter()
+        .chain(hint_tokens.iter().cloned())
+        .collect();
     let needed = (title_tokens.len() + 1) / 2;
 
     let mut best: Option<&TorrentResult> = None;
     let mut best_score = i64::MIN;
     for row in rows {
+        // A row The Pirate Bay lists with zero seeders has no complete copy
+        // available; grabbing it only parks the worker on a dead transfer.
+        if row.seeds == Some(0) {
+            continue;
+        }
         let haystack = normalize(&row.title);
         let artist_hit = artist_token.is_empty() || haystack.contains(&artist_token);
         if !artist_hit {
             continue;
         }
+        // An artist's name can also be the album's name ("Florent Pagny -
+        // Florent Pagny"), which made every other album by that artist look
+        // like a title match. Refuse a row whose title carries words that are
+        // neither the requested artist/title nor release metadata.
+        if significant_tokens(&row.title)
+            .into_iter()
+            .any(|token| !expected_tokens.contains(&token) && !is_torrent_noise_token(&token))
+        {
+            continue;
+        }
         let hits = title_tokens
             .iter()
-            .filter(|token| haystack.contains(token.as_str()))
+            .filter(|token| {
+                haystack
+                    .split_whitespace()
+                    .any(|word| word == token.as_str())
+            })
             .count();
         let hint_hits = hint_tokens
             .iter()
@@ -439,6 +462,81 @@ fn pick_best_release<'a>(
         }
     }
     best
+}
+
+/// Words uploaders put around an artist and album that describe the release
+/// rather than name another work.
+const TORRENT_NOISE_TOKENS: &[&str] = &[
+    "flac",
+    "lossless",
+    "alac",
+    "wav",
+    "mp3",
+    "v0",
+    "v2",
+    "320",
+    "kbps",
+    "vbr",
+    "aac",
+    "ogg",
+    "opus",
+    "m4a",
+    "web",
+    "webrip",
+    "rip",
+    "cd",
+    "disc",
+    "disk",
+    "vinyl",
+    "lp",
+    "ep",
+    "single",
+    "album",
+    "deluxe",
+    "edition",
+    "bonus",
+    "track",
+    "tracks",
+    "explicit",
+    "clean",
+    "digital",
+    "download",
+    "retail",
+    "promo",
+    "official",
+    "remaster",
+    "remastered",
+    "anniversary",
+    "special",
+    "limited",
+    "version",
+    "complete",
+    "box",
+    "set",
+    "integrale",
+    "intégrale",
+    "collector",
+    "inclus",
+    "france",
+    "french",
+    "fr",
+    "uk",
+    "us",
+    "eu",
+    "xw",
+];
+
+fn is_torrent_noise_token(token: &str) -> bool {
+    TORRENT_NOISE_TOKENS.contains(&token)
+        || token.chars().all(|character| character.is_ascii_digit())
+        || token
+            .strip_prefix("cd")
+            .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+        || token
+            .strip_prefix("disc")
+            .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
 }
 
 /// Lowercase, Unicode letters and digits, single spaces only. This keeps
@@ -1167,9 +1265,12 @@ async fn soulseek_search(client: &reqwest::Client, base: &str, query: &str) -> V
     let id = created.id;
     let get_url = format!("{base}/api/v0/searches/{id}?includeResponses=true");
     let mut responses = Vec::new();
-    // Soulseek searches run ~20-25s and finish as "Completed" or, when some
-    // peers are slow, "Completed, TimedOut" — either is done collecting.
-    for _ in 0..20 {
+    let mut completed = false;
+    // A broad artist search can draw over a hundred peers and take a minute
+    // to collect and persist its responses. Polling for only 30s returned an
+    // empty list while slskd was still working, and deleting the in-progress
+    // search made slskd fail to finalize it.
+    for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let current: SlskdSearch = match client.get(&get_url).send().await {
             Ok(response) => match response.error_for_status() {
@@ -1188,13 +1289,18 @@ async fn soulseek_search(client: &reqwest::Client, base: &str, query: &str) -> V
             .map(|state| state.to_ascii_lowercase().starts_with("completed"))
             .unwrap_or(false)
         {
+            completed = true;
             break;
         }
     }
-    let _ = client
-        .delete(format!("{base}/api/v0/searches/{id}"))
-        .send()
-        .await;
+    if completed {
+        let _ = client
+            .delete(format!("{base}/api/v0/searches/{id}"))
+            .send()
+            .await;
+    } else {
+        warn!("slskd search {query:?} did not complete in time");
+    }
     responses
 }
 
@@ -1298,9 +1404,15 @@ fn pick_soulseek(
             if !artist_hit {
                 continue;
             }
+            // Match the album title against the album folder, not the whole
+            // path: every folder under "Florent Pagny/" contains the artist's
+            // name, which must not make each of their other albums look like
+            // a self-titled one.
+            let album_scope = album_scope(&dir);
+            let album_words: HashSet<&str> = album_scope.split_whitespace().collect();
             let hits = title_tokens
                 .iter()
-                .filter(|token| haystack.contains(token.as_str()))
+                .filter(|token| album_words.contains(token.as_str()))
                 .count();
             let hint_hits = hint_tokens
                 .iter()
@@ -1312,8 +1424,7 @@ fn pick_soulseek(
                 .count();
             let title_ok = title_tokens.is_empty() || hits >= needed.max(1);
             let hint_ok = !hint_tokens.is_empty() && hint_hits >= 1;
-            let track_ok = track_hits >= 1;
-            if !title_ok && !hint_ok && !track_ok {
+            if !title_ok && !hint_ok {
                 continue;
             }
             let quality = audio
@@ -1461,6 +1572,34 @@ fn last_segment(directory: &str) -> String {
         .find(|segment| !segment.is_empty())
         .unwrap_or(directory)
         .to_string()
+}
+
+/// The folder that names the album: the leaf, or the parent when the leaf is
+/// a CD/disc segment of a multi-disc share.
+fn album_scope(directory: &str) -> String {
+    let normalized = directory.replace('\\', "/");
+    let mut segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if let Some(last) = segments.last().copied() {
+        let leaf = normalize(last);
+        let is_disc = leaf
+            .split_whitespace()
+            .next()
+            .map(|word| {
+                matches!(word, "cd" | "disc" | "disk" | "disque")
+                    || word
+                        .strip_prefix("cd")
+                        .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if is_disc && segments.len() > 1 {
+            segments.pop();
+        }
+    }
+    normalize(segments.last().copied().unwrap_or(""))
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,6 +1750,24 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_zero_seed_torrent() {
+        let rows = vec![row("Burial - Untrue (2007) [FLAC]", 0)];
+        assert!(pick_best_release(&rows, "Burial", "Untrue", None).is_none());
+    }
+
+    #[test]
+    fn refuses_another_album_when_the_artist_name_is_the_album_title() {
+        let rows = vec![
+            row("Florent Pagny - C'est Comme Ca", 20),
+            row("Florent Pagny - 2 Bis (2023)", 10),
+        ];
+        assert!(pick_best_release(&rows, "Florent Pagny", "Florent Pagny", None).is_none());
+        let rows = vec![row("Florent Pagny - Florent Pagny (2008) [FLAC]", 2)];
+        let best = pick_best_release(&rows, "Florent Pagny", "Florent Pagny", None).unwrap();
+        assert!(best.title.contains("2008"));
+    }
+
+    #[test]
     fn normalize_keeps_alphanumerics_and_collapses_punctuation() {
         assert_eq!(normalize("Burial - Untrue [FLAC]"), "burial untrue flac");
         assert_eq!(normalize("김범수 - 6집"), "김범수 6집");
@@ -1656,6 +1813,55 @@ mod tests {
         // Without the hint, the Latin album title alone does not name this
         // folder, so the confidence gate still refuses it.
         assert!(pick_soulseek(&[response], "김범수", "Kim Bum Soo", Some(15), None, &[]).is_none());
+    }
+
+    #[test]
+    fn soulseek_matches_the_album_folder_not_the_artist_parent() {
+        let file = |path: &str| SlskdFile {
+            filename: path.to_string(),
+            size: 30 * 1024 * 1024,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let wrong = SlskdResponse {
+            username: "peer".to_string(),
+            files: (1..=15)
+                .map(|track| {
+                    file(&format!(
+                        "music/Florent Pagny/Grandeur nature (2025)/{track:02} - Song {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        assert!(pick_soulseek(
+            &[wrong],
+            "Florent Pagny",
+            "Florent Pagny",
+            Some(15),
+            None,
+            &[]
+        )
+        .is_none());
+        let right = SlskdResponse {
+            username: "peer".to_string(),
+            files: (1..=15)
+                .map(|track| {
+                    file(&format!(
+                        "music/Florent Pagny/Florent Pagny (2008)/{track:02} - Song {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        assert!(pick_soulseek(
+            &[right],
+            "Florent Pagny",
+            "Florent Pagny",
+            Some(15),
+            None,
+            &[]
+        )
+        .is_some());
     }
 
     #[test]

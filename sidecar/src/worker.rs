@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{info, warn};
 
@@ -20,6 +20,9 @@ use super::*;
 const WORKER_PROTOCOL: &str = "1-draft";
 const WORKER_CAPABILITIES: [&str; 2] = ["job:acquire.release", "library:deliver"];
 const KINDS: [&str; 1] = ["acquire.release"];
+/// A torrent that has not moved a byte for this long is holding up the
+/// single-worker queue behind a dead swarm; release the job and try the next.
+const TORRENT_STALL_LIMIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Deserialize)]
 struct HelloAnswer {
@@ -488,8 +491,13 @@ async fn execute_job(
     control.set_key(Some(key.clone()));
     control.set_phase("downloading");
     let poll = Duration::from_secs(state.config.import_interval_secs.clamp(1, 5));
+    let mut last_progress = 0u64;
+    let mut last_progress_at = Instant::now();
     let local_files = loop {
         if control.is_stopped() {
+            if let Some(hash) = key.strip_prefix("torrent:") {
+                delete_torrent(client, state, hash).await;
+            }
             return PipelineOutcome::Stopped;
         }
         if now_ms() > job.attempt_deadline {
@@ -499,7 +507,31 @@ async fn execute_job(
             );
         }
         let imported = if let Some(hash) = key.strip_prefix("torrent:") {
-            import_finished_torrent(client, state, hash, staging, quality, control).await
+            let imported =
+                import_finished_torrent(client, state, hash, staging, quality, control).await;
+            if imported.is_ok() {
+                let (done, _total) = crate::torrent_progress(client, state, hash).await;
+                if let Some(done) = done.filter(|done| *done > 0) {
+                    let done = done.max(0) as u64;
+                    if done > last_progress {
+                        last_progress = done;
+                        last_progress_at = Instant::now();
+                    }
+                }
+                if last_progress_at.elapsed() >= TORRENT_STALL_LIMIT
+                    && !matches!(imported, Ok(Some(_)))
+                {
+                    delete_torrent(client, state, hash).await;
+                    return PipelineOutcome::Failed(
+                        "timed_out",
+                        format!(
+                            "torrent {hash} made no progress for {} seconds",
+                            TORRENT_STALL_LIMIT.as_secs()
+                        ),
+                    );
+                }
+            }
+            imported
         } else if let Some(rest) = key.strip_prefix("soulseek:") {
             import_finished_soulseek(client, state, rest, staging, quality, control).await
         } else {
@@ -546,6 +578,20 @@ async fn execute_job(
         ),
         Err(DeliveryError::Stopped) => PipelineOutcome::Stopped,
         Err(DeliveryError::Failed(code, detail)) => PipelineOutcome::Failed(code, detail),
+    }
+}
+
+async fn delete_torrent(client: &Client, state: &AppState, hash: &str) {
+    let url = format!("{}/torrents/{hash}/delete", state.config.rqbit_url);
+    match client.post(&url).send().await {
+        Ok(response) if response.status().is_success() => {
+            info!("worker: removed torrent {hash} after stopping")
+        }
+        Ok(response) => warn!(
+            "worker: removing torrent {hash} returned {}",
+            response.status()
+        ),
+        Err(error) => warn!("worker: removing torrent {hash} failed: {error}"),
     }
 }
 
