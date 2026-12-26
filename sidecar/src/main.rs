@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -46,6 +46,39 @@ fn now_ms() -> i64 {
 #[derive(Debug, Clone)]
 struct AppState {
     config: Config,
+    /// Local slskd download folders currently owned by a running job. Two
+    /// concurrent jobs cannot safely share a folder because slskd stores
+    /// downloads by remote directory leaf only.
+    soulseek_folders: Arc<Mutex<HashSet<String>>>,
+}
+
+struct SoulseekFolderLease {
+    folder: String,
+    active: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for SoulseekFolderLease {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(|held| held.into_inner());
+        active.remove(&self.folder);
+    }
+}
+
+impl AppState {
+    fn claim_soulseek_folder(&self, folder: &str) -> Option<SoulseekFolderLease> {
+        let mut active = self
+            .soulseek_folders
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if active.insert(folder.to_owned()) {
+            Some(SoulseekFolderLease {
+                folder: folder.to_owned(),
+                active: self.soulseek_folders.clone(),
+            })
+        } else {
+            None
+        }
+    }
 }
 
 mod worker;
@@ -118,7 +151,10 @@ async fn main() -> Result<()> {
         config.rqbit_url,
         config.data_dir.display()
     );
-    let state = Arc::new(AppState { config });
+    let state = Arc::new(AppState {
+        config,
+        soulseek_folders: Arc::new(Mutex::new(HashSet::new())),
+    });
     tokio::select! {
         result = worker::worker_loop(state) => result?,
         _ = shutdown_signal() => info!("acquisition worker shutting down"),
@@ -174,11 +210,14 @@ struct Cli {
     worker_token_file: std::path::PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum AcquireOutcome {
     /// The provider key the importer will see: `torrent:<infohash>` or
-    /// `soulseek:<user>|<directory>`.
-    Acquired(String),
+    /// `soulseek:<user>|<directory>`. A Soulseek job keeps its local download
+    /// folder leased until the job finishes with that candidate.
+    Acquired {
+        key: String,
+        folder_lease: Option<SoulseekFolderLease>,
+    },
     NotFound,
 }
 
@@ -206,7 +245,12 @@ async fn try_acquire(
         if let Some(chosen) = torrent {
             if let Some(magnet) = chosen.magnet {
                 match add_torrent(state, magnet).await {
-                    Ok(key) => return Ok(AcquireOutcome::Acquired(key)),
+                    Ok(key) => {
+                        return Ok(AcquireOutcome::Acquired {
+                            key,
+                            folder_lease: None,
+                        })
+                    }
                     Err(status) => warn!(
                         "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
                     ),
@@ -223,18 +267,37 @@ async fn try_acquire(
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if let Some(pick) = find_soulseek_release(
-            &client,
-            &base,
-            artist,
-            title,
-            expected_tracks,
-            None,
-            track_titles,
-            excluded_soulseek,
-        )
-        .await
-        {
+        let mut excluded = excluded_soulseek.clone();
+        let mut busy_waits = 0u32;
+        loop {
+            let Some(pick) = find_soulseek_release(
+                &client,
+                &base,
+                artist,
+                title,
+                expected_tracks,
+                None,
+                track_titles,
+                &excluded,
+            )
+            .await
+            else {
+                info!("acquire: {artist} - {title}: soulseek found nothing");
+                return Ok(AcquireOutcome::NotFound);
+            };
+            let local_folder = sanitize_folder(&last_segment(&pick.remote_dir));
+            let Some(lease) = state.claim_soulseek_folder(&local_folder) else {
+                // Another job is using the same slskd download folder. Wait
+                // for it briefly, then try the next candidate.
+                busy_waits += 1;
+                if busy_waits >= 90 {
+                    excluded.insert(soulseek_key(&pick.username, &pick.remote_dir));
+                    busy_waits = 0;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                continue;
+            };
             info!(
                 "soulseek: chose {} file(s) from {} for {}",
                 pick.files.len(),
@@ -244,10 +307,15 @@ async fn try_acquire(
             if enqueue_soulseek(&client, &base, &pick).await {
                 let key = soulseek_key(&pick.username, &pick.remote_dir);
                 info!("soulseek: enqueued a release into {}", pick.folder);
-                return Ok(AcquireOutcome::Acquired(key));
+                return Ok(AcquireOutcome::Acquired {
+                    key,
+                    folder_lease: Some(lease),
+                });
             }
+            drop(lease);
+            info!("acquire: {artist} - {title}: soulseek found nothing");
+            return Ok(AcquireOutcome::NotFound);
         }
-        info!("acquire: {artist} - {title}: soulseek found nothing");
     }
 
     Ok(AcquireOutcome::NotFound)
@@ -1196,6 +1264,8 @@ struct SlskdResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 struct SlskdFile {
+    #[serde(default)]
+    id: String,
     filename: String,
     #[serde(default)]
     size: u64,
@@ -1690,6 +1760,24 @@ fn basename(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// slskd files downloads under the remote directory's last segment, with
+/// characters the filesystem dislikes replaced. Look for that first, then
+/// the raw leaf in case slskd kept it unchanged.
+fn soulseek_local_dir(downloads_root: &std::path::Path, directory: &str) -> std::path::PathBuf {
+    let leaf = last_segment(directory);
+    let sanitized = downloads_root.join(sanitize_folder(&leaf));
+    if sanitized.is_dir() {
+        sanitized
+    } else {
+        let exact = downloads_root.join(&leaf);
+        if exact.is_dir() {
+            exact
+        } else {
+            sanitized
+        }
+    }
+}
+
 fn collect_files_sync(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1917,6 +2005,7 @@ mod tests {
     #[test]
     fn a_korean_folder_matches_with_its_hint_even_when_the_album_title_is_latin() {
         let file = |name: &str| SlskdFile {
+            id: String::new(),
             filename: name.to_string(),
             size: 30 * 1024 * 1024,
             state: None,
@@ -1960,6 +2049,7 @@ mod tests {
     #[test]
     fn soulseek_matches_the_album_folder_not_the_artist_parent() {
         let file = |path: &str| SlskdFile {
+            id: String::new(),
             filename: path.to_string(),
             size: 30 * 1024 * 1024,
             state: None,
@@ -2015,6 +2105,7 @@ mod tests {
     #[test]
     fn soulseek_rejects_a_wrong_self_titled_compilation() {
         let file = |path: &str| SlskdFile {
+            id: String::new(),
             filename: path.to_string(),
             size: 30 * 1024 * 1024,
             state: None,
@@ -2085,6 +2176,7 @@ mod tests {
     #[test]
     fn multi_artist_soundtrack_matches_without_the_artist_folder_name() {
         let file = |path: &str| SlskdFile {
+            id: String::new(),
             filename: path.to_string(),
             size: 30 * 1024 * 1024,
             state: None,
@@ -2119,6 +2211,7 @@ mod tests {
     #[test]
     fn excluded_soulseek_candidate_is_skipped_for_the_next_peer() {
         let file = |path: &str| SlskdFile {
+            id: String::new(),
             filename: path.to_string(),
             size: 30 * 1024 * 1024,
             state: None,
@@ -2210,6 +2303,7 @@ mod tests {
     #[test]
     fn soulseek_progress_sums_bytes_and_never_exceeds_the_total() {
         let file = |size: u64, moved: u64| SlskdFile {
+            id: String::new(),
             filename: "Music/Album/01.flac".to_string(),
             size,
             state: None,

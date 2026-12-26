@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use super::*;
@@ -26,6 +27,8 @@ const KINDS: [&str; 1] = ["acquire.release"];
 const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(180);
 /// How many different Soulseek peers to try for one job before giving up.
 const MAX_SOULSEEK_ATTEMPTS: usize = 3;
+/// Upper bound on jobs run at once, even if the server advertises more.
+const MAX_WORKER_JOBS: i64 = 16;
 
 #[derive(Debug, Deserialize)]
 struct HelloAnswer {
@@ -173,18 +176,33 @@ enum DeliveryError {
     Failed(&'static str, String),
 }
 
+fn log_job_result(result: std::result::Result<Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("worker: job ended with a worker error: {error:#}"),
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => warn!("worker: job task failed: {error}"),
+    }
+}
+
 pub async fn worker_loop(state: Arc<AppState>) -> Result<()> {
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
         .context("could not build the worker HTTP client")?;
     let mut greeted = false;
+    let mut limit = 1usize;
+    let mut jobs: JoinSet<Result<()>> = JoinSet::new();
     loop {
+        while let Some(finished) = jobs.try_join_next() {
+            log_job_result(finished);
+        }
         if !greeted {
             match hello(&state, &client).await {
                 Ok(answer) if answer.protocol.as_deref() == Some(WORKER_PROTOCOL) => {
+                    limit = answer.max_jobs.clamp(1, MAX_WORKER_JOBS) as usize;
                     info!(
-                        "worker: hello accepted as {} (max {} job(s), recognised {:?}{})",
+                        "worker: hello accepted as {} (max {} job(s), running up to {limit}, recognised {:?}{})",
                         answer.worker_name,
                         answer.max_jobs,
                         answer.recognised,
@@ -212,18 +230,24 @@ pub async fn worker_loop(state: Arc<AppState>) -> Result<()> {
                 continue;
             }
         }
-        match claim_job(&state, &client).await {
-            Ok(Some(job)) => {
-                if let Err(error) = run_job(state.clone(), client.clone(), job).await {
-                    warn!("worker: job ended with a worker error: {error:#}");
+        if jobs.len() < limit {
+            match claim_job(&state, &client).await {
+                Ok(Some(job)) => {
+                    let job_state = state.clone();
+                    let job_client = client.clone();
+                    jobs.spawn(async move { run_job(job_state, job_client, job).await });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!("worker: claim failed: {error:#}");
+                    greeted = false;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             }
-            Ok(None) => {}
-            Err(error) => {
-                warn!("worker: claim failed: {error:#}");
-                greeted = false;
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
+            continue;
+        }
+        if let Some(finished) = jobs.join_next().await {
+            log_job_result(finished);
         }
     }
 }
@@ -477,7 +501,7 @@ async fn execute_job(
         if control.is_stopped() {
             return PipelineOutcome::Stopped;
         }
-        let key = match try_acquire(
+        let (key, _folder_lease) = match try_acquire(
             state,
             &edition.artist,
             &edition.title,
@@ -489,7 +513,7 @@ async fn execute_job(
         )
         .await
         {
-            Ok(AcquireOutcome::Acquired(key)) => key,
+            Ok(AcquireOutcome::Acquired { key, folder_lease }) => (key, folder_lease),
             Ok(AcquireOutcome::NotFound) => {
                 if let Some((code, detail)) = last_failure.take() {
                     return PipelineOutcome::Failed(code, detail);
@@ -731,11 +755,7 @@ async fn cancel_soulseek_downloads(client: &Client, state: &AppState, key: &str)
             }
         }
     }
-    let local_dir = state
-        .config
-        .data_dir
-        .join("soulseek")
-        .join(sanitize_folder(&last_segment(&directory)));
+    let local_dir = soulseek_local_dir(&state.config.data_dir.join("soulseek"), &directory);
     if !names.is_empty() {
         let mut local = Vec::new();
         collect_files_sync(&local_dir, &mut local);
@@ -924,8 +944,9 @@ async fn import_finished_soulseek(
     control.set_phase("converting");
     let folder = sanitize_folder(&last_segment(&transfer.directory));
     let downloads_root = state.config.data_dir.join("soulseek");
+    let local_dir = soulseek_local_dir(&downloads_root, &transfer.directory);
     let mut local = Vec::new();
-    collect_files_sync(&downloads_root, &mut local);
+    collect_files_sync(&local_dir, &mut local);
     let wanted: HashSet<String> = audio
         .iter()
         .map(|file| basename(&file.filename).to_ascii_lowercase())
@@ -947,10 +968,19 @@ async fn import_finished_soulseek(
             paths.push(filed);
         }
     }
-    let _ = client
-        .delete(format!("{base}/api/v0/transfers/downloads/all/completed"))
-        .send()
-        .await;
+    // Clear only this job's completed transfer. A global clear would race
+    // with the other jobs running in parallel against the same slskd.
+    for file in &transfer.files {
+        if file.id.is_empty() {
+            continue;
+        }
+        let url = format!(
+            "{base}/api/v0/transfers/downloads/{}/{}?remove=true",
+            path_escape(user),
+            file.id
+        );
+        let _ = client.delete(url).send().await;
+    }
     Ok(SoulseekImport::Done(paths))
 }
 
