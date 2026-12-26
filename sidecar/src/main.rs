@@ -191,24 +191,30 @@ async fn try_acquire(
     expected_tracks: Option<usize>,
     track_titles: &[String],
     _quality: &str,
+    allow_torrent: bool,
+    excluded_soulseek: &HashSet<String>,
 ) -> Result<AcquireOutcome, StatusCode> {
     info!("acquire: {artist} - {title}: expected tracks {expected_tracks:?}");
 
-    info!("acquire: {artist} - {title}: searching torrents");
-    let torrent = find_release(artist, title, None).await;
-    info!(
-        "acquire: {artist} - {title}: torrent result {:?}",
-        torrent.as_ref().map(|row| row.title.clone())
-    );
-    if let Some(chosen) = torrent {
-        if let Some(magnet) = chosen.magnet {
-            match add_torrent(state, magnet).await {
-                Ok(key) => return Ok(AcquireOutcome::Acquired(key)),
-                Err(status) => warn!(
-                    "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
-                ),
+    if allow_torrent {
+        info!("acquire: {artist} - {title}: searching torrents");
+        let torrent = find_release(artist, title, None).await;
+        info!(
+            "acquire: {artist} - {title}: torrent result {:?}",
+            torrent.as_ref().map(|row| row.title.clone())
+        );
+        if let Some(chosen) = torrent {
+            if let Some(magnet) = chosen.magnet {
+                match add_torrent(state, magnet).await {
+                    Ok(key) => return Ok(AcquireOutcome::Acquired(key)),
+                    Err(status) => warn!(
+                        "acquire: {artist} - {title}: torrent add failed ({status:?}); trying Soulseek"
+                    ),
+                }
             }
         }
+    } else {
+        info!("acquire: {artist} - {title}: skipping torrents after a failed attempt");
     }
 
     if let Some(base) = state.config.soulseek_url.clone() {
@@ -225,6 +231,7 @@ async fn try_acquire(
             expected_tracks,
             None,
             track_titles,
+            excluded_soulseek,
         )
         .await
         {
@@ -1179,6 +1186,12 @@ struct SlskdResponse {
     username: String,
     #[serde(default)]
     files: Vec<SlskdFile>,
+    #[serde(default, rename = "hasFreeUploadSlot")]
+    has_free_upload_slot: bool,
+    #[serde(default, rename = "queueLength")]
+    queue_length: u64,
+    #[serde(default, rename = "uploadSpeed")]
+    upload_speed: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1307,16 +1320,21 @@ async fn soulseek_search(client: &reqwest::Client, base: &str, query: &str) -> V
 /// Choose the safest, best-matching directory: all audio, none forbidden, a
 /// plausible size, the artist and at least half the album's words, and — when
 /// known — the right number of tracks (±1). Prefer lossless.
-fn pick_soulseek(
+fn pick_soulseek_filtered(
     responses: &[SlskdResponse],
     artist: &str,
     title: &str,
     expected_tracks: Option<usize>,
     query: Option<&str>,
     track_titles: &[String],
+    excluded: &HashSet<String>,
 ) -> Option<SoulseekPick> {
     let artist_token = first_token(artist);
     let artist_tokens: HashSet<String> = significant_tokens(artist).into_iter().collect();
+    let multi_artist = artist.contains(',')
+        || artist.contains('&')
+        || artist.to_ascii_lowercase().contains(" feat")
+        || artist_tokens.len() > 2;
     let title_tokens = significant_tokens(title);
     let hint_tokens = query.map(significant_tokens).unwrap_or_default();
     let needed = (title_tokens.len() + 1) / 2;
@@ -1339,7 +1357,7 @@ fn pick_soulseek(
         }
 
         for (dir, files) in by_dir {
-            if files.is_empty() {
+            if files.is_empty() || excluded.contains(&soulseek_key(&response.username, &dir)) {
                 continue;
             }
             // Only audio is ever fetched. Metadata a peer bundles alongside
@@ -1401,7 +1419,14 @@ fn pick_soulseek(
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            let artist_hit = artist_token.is_empty() || haystack.contains(&artist_token);
+            // A soundtrack or collaboration can sit under a different
+            // performer's name (or none): for multi-artist credits, let the
+            // album folder and tracklist carry the confidence check.
+            let artist_hit = multi_artist
+                || artist_token.is_empty()
+                || artist_tokens
+                    .iter()
+                    .any(|token| haystack.split_whitespace().any(|word| word == token));
             if !artist_hit {
                 continue;
             }
@@ -1466,11 +1491,18 @@ fn pick_soulseek(
             let track_penalty = expected_tracks
                 .map(|expected| (expected as i64 - audio.len() as i64).abs())
                 .unwrap_or(0);
+            let peer_bonus = if response.has_free_upload_slot {
+                1_200
+            } else {
+                0
+            } - (response.queue_length.min(50) as i64) * 30
+                + (response.upload_speed.min(5_000_000) / 100_000) as i64;
             let score = (hits as i64) * 1000
                 + (hint_hits as i64) * 800
                 + (track_hits as i64) * 200
                 + quality * 100
-                - track_penalty * 10;
+                - track_penalty * 10
+                + peer_bonus;
             let pick = SoulseekPick {
                 username: response.username.clone(),
                 folder: sanitize_folder(&format!("{artist} - {title}")),
@@ -1489,6 +1521,26 @@ fn pick_soulseek(
     best.map(|(_, pick)| pick)
 }
 
+#[cfg(test)]
+fn pick_soulseek(
+    responses: &[SlskdResponse],
+    artist: &str,
+    title: &str,
+    expected_tracks: Option<usize>,
+    query: Option<&str>,
+    track_titles: &[String],
+) -> Option<SoulseekPick> {
+    pick_soulseek_filtered(
+        responses,
+        artist,
+        title,
+        expected_tracks,
+        query,
+        track_titles,
+        &HashSet::new(),
+    )
+}
+
 fn sanitize_folder(value: &str) -> String {
     value
         .chars()
@@ -1504,6 +1556,44 @@ fn sanitize_folder(value: &str) -> String {
         .to_string()
 }
 
+/// The distinctive words of a title for a shorter Soulseek query; long
+/// soundtrack titles and strings of small words otherwise return nothing.
+fn title_keywords(value: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a",
+        "an",
+        "and",
+        "at",
+        "de",
+        "des",
+        "du",
+        "et",
+        "for",
+        "from",
+        "ft",
+        "feat",
+        "in",
+        "la",
+        "le",
+        "les",
+        "live",
+        "motion",
+        "music",
+        "of",
+        "on",
+        "original",
+        "picture",
+        "soundtrack",
+        "the",
+        "to",
+        "with",
+    ];
+    significant_tokens(value)
+        .into_iter()
+        .filter(|token| !STOP.contains(&token.as_str()))
+        .collect()
+}
+
 async fn find_soulseek_release(
     client: &reqwest::Client,
     base: &str,
@@ -1512,6 +1602,7 @@ async fn find_soulseek_release(
     expected_tracks: Option<usize>,
     query: Option<&str>,
     track_titles: &[String],
+    excluded: &HashSet<String>,
 ) -> Option<SoulseekPick> {
     let hint = query
         .map(str::trim)
@@ -1523,6 +1614,27 @@ async fn find_soulseek_release(
             search_queries.push(format!("{artist} {hint}"));
         }
     }
+    let short_title = title_keywords(title)
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let primary_artist = artist
+        .split([',', '&'])
+        .next()
+        .unwrap_or(artist)
+        .trim()
+        .to_string();
+    let multi_artist = primary_artist.len() < artist.trim().len();
+    if !short_title.is_empty()
+        && short_title != normalize(title)
+        && (multi_artist || significant_tokens(title).len() > 4)
+    {
+        if multi_artist {
+            search_queries.push(format!("{primary_artist} {short_title}"));
+        }
+        search_queries.push(short_title);
+    }
     search_queries.push(artist.to_string());
     let mut searched: HashSet<String> = HashSet::new();
     for search_query in search_queries {
@@ -1530,13 +1642,14 @@ async fn find_soulseek_release(
             continue;
         }
         let responses = soulseek_search(client, base, &search_query).await;
-        if let Some(pick) = pick_soulseek(
+        if let Some(pick) = pick_soulseek_filtered(
             &responses,
             artist,
             title,
             expected_tracks,
             hint.as_deref(),
             track_titles,
+            excluded,
         ) {
             return Some(pick);
         }
@@ -1821,6 +1934,9 @@ mod tests {
                 .to_string();
         let response = SlskdResponse {
             username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
             files,
         };
         // The album title is Latin ("Kim Bum Soo"); the folder is Korean and
@@ -1852,6 +1968,9 @@ mod tests {
         };
         let wrong = SlskdResponse {
             username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
             files: (1..=15)
                 .map(|track| {
                     file(&format!(
@@ -1871,6 +1990,9 @@ mod tests {
         .is_none());
         let right = SlskdResponse {
             username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
             files: (1..=15)
                 .map(|track| {
                     file(&format!(
@@ -1902,6 +2024,9 @@ mod tests {
         let target: Vec<String> = (1..=15).map(|track| format!("Target {track}")).collect();
         let wrong = SlskdResponse {
             username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
             files: (1..=15)
                 .map(|track| {
                     file(&format!(
@@ -1921,6 +2046,9 @@ mod tests {
         .is_none());
         let right = SlskdResponse {
             username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
             files: (1..=15)
                 .map(|track| {
                     file(&format!(
@@ -1938,6 +2066,96 @@ mod tests {
             &target
         )
         .is_some());
+    }
+
+    #[test]
+    fn short_title_query_keeps_distinctive_words() {
+        let top_gun = title_keywords("Top Gun: Maverick: Music From the Motion Picture");
+        assert_eq!(
+            top_gun.into_iter().take(3).collect::<Vec<_>>().join(" "),
+            "top gun maverick"
+        );
+        let live = title_keywords("Live at the Royal Albert Hall");
+        assert_eq!(
+            live.into_iter().take(3).collect::<Vec<_>>().join(" "),
+            "royal albert hall"
+        );
+    }
+
+    #[test]
+    fn multi_artist_soundtrack_matches_without_the_artist_folder_name() {
+        let file = |path: &str| SlskdFile {
+            filename: path.to_string(),
+            size: 30 * 1024 * 1024,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let target: Vec<String> = (1..=13).map(|track| format!("Target {track}")).collect();
+        let response = SlskdResponse {
+            username: "peer".to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
+            files: (1..=13)
+                .map(|track| {
+                    file(&format!(
+                        "Soundtracks/Top Gun Maverick (2022)/{track:02} - Target {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        assert!(pick_soulseek(
+            &[response],
+            "Lorne Balfe, Harold Faltermeyer, Lady Gaga & Hans Zimmer",
+            "Top Gun: Maverick: Music From the Motion Picture",
+            Some(13),
+            None,
+            &target
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn excluded_soulseek_candidate_is_skipped_for_the_next_peer() {
+        let file = |path: &str| SlskdFile {
+            filename: path.to_string(),
+            size: 30 * 1024 * 1024,
+            state: None,
+            is_locked: false,
+            bytes_transferred: 0,
+        };
+        let make = |username: &str| SlskdResponse {
+            username: username.to_string(),
+            has_free_upload_slot: true,
+            queue_length: 0,
+            upload_speed: 0,
+            files: (1..=15)
+                .map(|track| {
+                    file(&format!(
+                        "music/Florent Pagny/Florent Pagny (2008)/{track:02} - Target {track}.flac"
+                    ))
+                })
+                .collect(),
+        };
+        let target: Vec<String> = (1..=15).map(|track| format!("Target {track}")).collect();
+        let first = make("first");
+        let second = make("second");
+        let excluded = HashSet::from([soulseek_key(
+            "first",
+            "music/Florent Pagny/Florent Pagny (2008)",
+        )]);
+        let pick = pick_soulseek_filtered(
+            &[first, second],
+            "Florent Pagny",
+            "Florent Pagny",
+            Some(15),
+            None,
+            &target,
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(pick.username, "second");
     }
 
     #[test]

@@ -24,6 +24,8 @@ const KINDS: [&str; 1] = ["acquire.release"];
 /// single-worker queue behind a dead swarm or an unserved Soulseek peer;
 /// release the job and try the next.
 const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(180);
+/// How many different Soulseek peers to try for one job before giving up.
+const MAX_SOULSEEK_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Deserialize)]
 struct HelloAnswer {
@@ -465,90 +467,139 @@ async fn execute_job(
         "worker: acquiring {} - {} ({}) for release {} at {}",
         edition.artist, edition.title, job.job_id, edition.release_mbid, quality
     );
-    let key = match try_acquire(
-        state,
-        &edition.artist,
-        &edition.title,
-        expected_tracks,
-        &track_titles,
-        quality,
-    )
-    .await
-    {
-        Ok(AcquireOutcome::Acquired(key)) => key,
-        Ok(AcquireOutcome::NotFound) => {
-            return PipelineOutcome::NotFound(format!(
-                "no release found for {} - {}",
-                edition.artist, edition.title
-            ))
-        }
-        Err(status) => {
-            return PipelineOutcome::Failed(
-                "unavailable",
-                format!("acquirement failed with {status:?}"),
-            )
-        }
-    };
-    control.set_key(Some(key.clone()));
-    control.set_phase("downloading");
     let poll = Duration::from_secs(state.config.import_interval_secs.clamp(1, 5));
-    let mut last_progress = 0u64;
-    let mut last_progress_at = Instant::now();
-    let local_files = loop {
+    let mut allow_torrent = true;
+    let mut excluded_soulseek: HashSet<String> = HashSet::new();
+    let mut soulseek_attempts = 0usize;
+    let mut last_failure: Option<(&'static str, String)> = None;
+    let local_files: Vec<PathBuf> = 'acquire: loop {
+        control.set_phase("searching");
         if control.is_stopped() {
-            if let Some(hash) = key.strip_prefix("torrent:") {
-                delete_torrent(client, state, hash).await;
-            }
             return PipelineOutcome::Stopped;
         }
-        if now_ms() > job.attempt_deadline {
-            return PipelineOutcome::Failed(
-                "timed_out",
-                "the worker ran past the server's attempt deadline".to_owned(),
-            );
-        }
-        let imported = if let Some(hash) = key.strip_prefix("torrent:") {
-            import_finished_torrent(client, state, hash, staging, quality, control).await
-        } else if let Some(rest) = key.strip_prefix("soulseek:") {
-            import_finished_soulseek(client, state, rest, staging, quality, control).await
-        } else {
-            return PipelineOutcome::Failed(
-                "unavailable",
-                "the downloader returned an unknown job key".to_owned(),
-            );
-        };
-        if imported.is_ok() {
-            let (done, _total) = progress_for(state, client, Some(&key)).await;
-            if let Some(done) = done.filter(|done| *done > 0) {
-                let done = done.max(0) as u64;
-                if done > last_progress {
-                    last_progress = done;
-                    last_progress_at = Instant::now();
+        let key = match try_acquire(
+            state,
+            &edition.artist,
+            &edition.title,
+            expected_tracks,
+            &track_titles,
+            quality,
+            allow_torrent,
+            &excluded_soulseek,
+        )
+        .await
+        {
+            Ok(AcquireOutcome::Acquired(key)) => key,
+            Ok(AcquireOutcome::NotFound) => {
+                if let Some((code, detail)) = last_failure.take() {
+                    return PipelineOutcome::Failed(code, detail);
                 }
+                return PipelineOutcome::NotFound(format!(
+                    "no release found for {} - {}",
+                    edition.artist, edition.title
+                ));
             }
-            if last_progress_at.elapsed() >= DOWNLOAD_STALL_LIMIT
-                && !matches!(imported, Ok(Some(_)))
-            {
+            Err(status) => {
+                return PipelineOutcome::Failed(
+                    "unavailable",
+                    format!("acquirement failed with {status:?}"),
+                )
+            }
+        };
+        control.set_key(Some(key.clone()));
+        control.set_phase("downloading");
+        let mut last_progress = 0u64;
+        let mut last_progress_at = Instant::now();
+        let (candidate_paths, candidate_failure): (
+            Option<Vec<PathBuf>>,
+            Option<(&'static str, String)>,
+        ) = loop {
+            if control.is_stopped() {
                 if let Some(hash) = key.strip_prefix("torrent:") {
                     delete_torrent(client, state, hash).await;
+                } else if key.starts_with("soulseek:") {
+                    cancel_soulseek_downloads(client, state, &key).await;
                 }
+                return PipelineOutcome::Stopped;
+            }
+            if now_ms() > job.attempt_deadline {
                 return PipelineOutcome::Failed(
                     "timed_out",
-                    format!(
-                        "download {key} made no progress for {} seconds",
-                        DOWNLOAD_STALL_LIMIT.as_secs()
-                    ),
+                    "the worker ran past the server's attempt deadline".to_owned(),
                 );
             }
+            let imported = if let Some(hash) = key.strip_prefix("torrent:") {
+                import_finished_torrent(client, state, hash, staging, quality, control).await
+            } else if let Some(rest) = key.strip_prefix("soulseek:") {
+                match import_finished_soulseek(client, state, rest, staging, quality, control).await
+                {
+                    Ok(SoulseekImport::Pending) => Ok(None),
+                    Ok(SoulseekImport::Done(paths)) => Ok(Some(paths)),
+                    Ok(SoulseekImport::Rejected(detail)) => {
+                        break (None, Some(("rejected_content", detail)));
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                return PipelineOutcome::Failed(
+                    "unavailable",
+                    "the downloader returned an unknown job key".to_owned(),
+                );
+            };
+            if imported.is_ok() {
+                let (done, _total) = progress_for(state, client, Some(&key)).await;
+                if let Some(done) = done.filter(|done| *done > 0) {
+                    let done = done.max(0) as u64;
+                    if done > last_progress {
+                        last_progress = done;
+                        last_progress_at = Instant::now();
+                    }
+                }
+                if last_progress_at.elapsed() >= DOWNLOAD_STALL_LIMIT
+                    && !matches!(imported, Ok(Some(_)))
+                {
+                    break (
+                        None,
+                        Some((
+                            "timed_out",
+                            format!(
+                                "download {key} made no progress for {} seconds",
+                                DOWNLOAD_STALL_LIMIT.as_secs()
+                            ),
+                        )),
+                    );
+                }
+            }
+            match imported {
+                Ok(Some(paths)) => break (Some(paths), None),
+                Ok(None) => {}
+                Err(error) => warn!("worker: import check failed: {error}"),
+            }
+            tokio::time::sleep(poll).await;
+        };
+        control.set_key(None);
+        if let Some(paths) = candidate_paths {
+            break 'acquire paths;
         }
-        match imported {
-            Ok(Some(paths)) => break paths,
-            Ok(None) => {}
-            Err(error) => warn!("worker: import check failed: {error}"),
+        let (code, detail) = candidate_failure
+            .unwrap_or_else(|| ("unavailable", "the download ended without files".to_owned()));
+        warn!("worker: candidate {key} failed: {detail}");
+        if let Some(hash) = key.strip_prefix("torrent:") {
+            delete_torrent(client, state, hash).await;
+            allow_torrent = false;
+            last_failure = Some((code, detail));
+            continue 'acquire;
         }
-        tokio::time::sleep(poll).await;
+        cancel_soulseek_downloads(client, state, &key).await;
+        excluded_soulseek.insert(key);
+        soulseek_attempts += 1;
+        last_failure = Some((code, detail));
+        if soulseek_attempts >= MAX_SOULSEEK_ATTEMPTS {
+            if let Some((code, detail)) = last_failure.take() {
+                return PipelineOutcome::Failed(code, detail);
+            }
+        }
     };
-    control.set_key(None);
     if control.is_stopped() {
         return PipelineOutcome::Stopped;
     }
@@ -593,6 +644,113 @@ async fn delete_torrent(client: &Client, state: &AppState, hash: &str) {
             response.status()
         ),
         Err(error) => warn!("worker: removing torrent {hash} failed: {error}"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SlskdTransferUser {
+    username: String,
+    #[serde(default)]
+    directories: Vec<SlskdTransferDirectory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlskdTransferDirectory {
+    #[serde(default)]
+    directory: String,
+    #[serde(default)]
+    files: Vec<SlskdTransferFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlskdTransferFile {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    filename: String,
+}
+
+/// Cancel the slskd transfers of a candidate that was rejected or stalled and
+/// clear the files it already put in the shared Soulseek drop folder, so a
+/// later peer for another job cannot mix them into its import.
+async fn cancel_soulseek_downloads(client: &Client, state: &AppState, key: &str) {
+    let Some(base) = state.config.soulseek_url.clone() else {
+        return;
+    };
+    let Some((username, directory)) = key
+        .strip_prefix("soulseek:")
+        .and_then(|rest| rest.split_once('|'))
+    else {
+        return;
+    };
+    let users: Vec<SlskdTransferUser> = match client
+        .get(format!("{base}/api/v0/transfers/downloads"))
+        .send()
+        .await
+    {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => match response.json().await {
+                Ok(users) => users,
+                Err(error) => {
+                    warn!("slskd cleanup parse failed: {error}");
+                    return;
+                }
+            },
+            Err(error) => {
+                warn!("slskd cleanup list failed: {error}");
+                return;
+            }
+        },
+        Err(error) => {
+            warn!("slskd cleanup list failed: {error}");
+            return;
+        }
+    };
+    let normalized = directory.replace('\\', "/");
+    let mut names = Vec::new();
+    for user in users {
+        if user.username != username {
+            continue;
+        }
+        for transfer in user.directories {
+            if transfer.directory.replace('\\', "/") != normalized {
+                continue;
+            }
+            for file in transfer.files {
+                if !file.id.is_empty() {
+                    let url = format!(
+                        "{base}/api/v0/transfers/downloads/{}/{}?remove=true",
+                        path_escape(&username),
+                        file.id
+                    );
+                    let _ = client.delete(url).send().await;
+                }
+                if !file.filename.is_empty() {
+                    names.push(basename(&file.filename));
+                }
+            }
+        }
+    }
+    let local_dir = state
+        .config
+        .data_dir
+        .join("soulseek")
+        .join(sanitize_folder(&last_segment(&directory)));
+    if !names.is_empty() {
+        let mut local = Vec::new();
+        collect_files_sync(&local_dir, &mut local);
+        for path in local {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if names
+                .iter()
+                .any(|wanted| wanted.eq_ignore_ascii_case(&name))
+            {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
     }
 }
 
@@ -690,6 +848,12 @@ async fn import_finished_torrent(
     Ok(Some(paths))
 }
 
+enum SoulseekImport {
+    Pending,
+    Done(Vec<PathBuf>),
+    Rejected(String),
+}
+
 async fn import_finished_soulseek(
     client: &Client,
     state: &AppState,
@@ -697,9 +861,9 @@ async fn import_finished_soulseek(
     staging: &Path,
     quality: &str,
     control: &JobControl,
-) -> Result<Option<Vec<PathBuf>>, String> {
+) -> Result<SoulseekImport, String> {
     let Some(base) = state.config.soulseek_url.clone() else {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
     };
     let users: Vec<SlskdUserDownloads> = match client
         .get(format!("{base}/api/v0/transfers/downloads"))
@@ -708,23 +872,23 @@ async fn import_finished_soulseek(
     {
         Ok(response) => match response.error_for_status() {
             Ok(response) => response.json().await.map_err(|error| error.to_string())?,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(SoulseekImport::Pending),
         },
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(SoulseekImport::Pending),
     };
     let Some((user, directory)) = key.split_once('|') else {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
     };
     let directory = directory.replace('\\', "/");
     let Some(user_row) = users.iter().find(|row| row.username == user) else {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
     };
     let Some(transfer) = user_row
         .directories
         .iter()
         .find(|row| row.directory.replace('\\', "/") == directory)
     else {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
     };
     let audio: Vec<&SlskdFile> = transfer
         .files
@@ -732,7 +896,21 @@ async fn import_finished_soulseek(
         .filter(|file| is_audio_name(&file.filename) && !is_forbidden_name(&file.filename))
         .collect();
     if audio.is_empty() {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
+    }
+    // A peer that rejected us (country block, too many megabytes, offline)
+    // will not start later; report it now so the worker can pick another peer.
+    if let Some(state) = audio
+        .iter()
+        .filter_map(|file| file.state.as_deref())
+        .find(|state| {
+            let state = state.to_ascii_lowercase();
+            state.contains("rejected") || state.contains("failed") || state.contains("errored")
+        })
+    {
+        return Ok(SoulseekImport::Rejected(format!(
+            "soulseek peer {user} rejected the transfer ({state})"
+        )));
     }
     let all_done = audio.iter().all(|file| {
         file.state
@@ -741,7 +919,7 @@ async fn import_finished_soulseek(
             .unwrap_or(false)
     });
     if !all_done {
-        return Ok(None);
+        return Ok(SoulseekImport::Pending);
     }
     control.set_phase("converting");
     let folder = sanitize_folder(&last_segment(&transfer.directory));
@@ -773,7 +951,7 @@ async fn import_finished_soulseek(
         .delete(format!("{base}/api/v0/transfers/downloads/all/completed"))
         .send()
         .await;
-    Ok(Some(paths))
+    Ok(SoulseekImport::Done(paths))
 }
 
 struct FileFacts {
